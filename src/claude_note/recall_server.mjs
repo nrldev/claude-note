@@ -201,7 +201,10 @@ export class ScopedLexicalWorker {
   close() { const worker = this.worker; this.worker = null; if (worker) void worker.terminate(); }
 }
 
-export function createRecallService({ store, llm, lexical, manifest = {}, queueLimit = 8, maxRequestMs = 8000,
+// A request deadline belongs to the client; only a call still running after this long is hung.
+const HANG_MS = 40000;
+
+export function createRecallService({ store, llm, lexical, manifest = {}, queueLimit = 8, maxRequestMs = 22000, hangMs = HANG_MS,
   modelAvailable = () => true, fallbackLexical, onFatal = () => {}, onJobStart = () => {}, now = Date.now }) {
   const started = now(), waiting = [];
   let active = false, poisoned = false, closed = false, expired = 0, rejected = 0;
@@ -272,15 +275,19 @@ export function createRecallService({ store, llm, lexical, manifest = {}, queueL
   async function modelCall(fn, deadline) {
     remaining(deadline);
     if (poisoned) throw err('poisoned', 'Model worker requires restart');
+    // A native model call cannot be cancelled: keep owning it past the client deadline, so
+    // no second model is admitted, and give up on the process only when it looks hung.
     let timer;
     try {
-      return await Promise.race([Promise.resolve().then(() => { remaining(deadline); return fn(); }), new Promise((_, reject) => {
+      const value = await Promise.race([Promise.resolve().then(() => { remaining(deadline); return fn(); }), new Promise((_, reject) => {
         timer = setTimeout(() => {
-          poisoned = true; degradation.add('model_deadline_requires_restart');
-          lexical.close?.(); reject(err('deadline', 'Model deadline expired; restart required'));
+          poisoned = true; degradation.add('model_hang_requires_restart');
+          lexical.close?.(); reject(err('deadline', 'Model call hung; restart required'));
           onFatal();
-        }, Math.max(1, deadline - now()));
+        }, hangMs);
       })]);
+      remaining(deadline);
+      return value;
     } finally { clearTimeout(timer); }
   }
   async function lexicalSearch(query, collections, limit, deadline) {
@@ -588,7 +595,7 @@ if (!isMainThread && workerData?.kind === 'claude-note-runtime') {
 
 // The parent event loop performs no QMD/SQLite/model calls. It can therefore
 // enforce a deadline even when a native SDK call blocks the runtime's loop.
-export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 15000, queueLimit = 8 } = {}) {
+export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 15000, queueLimit = 8, hangMs = HANG_MS } = {}) {
   // This is the proxy lifetime, not a process-spawn or Worker-construction watchdog.
   const startupDeadline = performance.now() + startupMs;
   const pending = new Map(), expiredJobs = new Map();
@@ -608,6 +615,7 @@ export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 150
     poisoned = true;
     void worker.terminate();
     for (const [id, job] of pending) { clearTimeout(job.timer); job.reject(err('poisoned', 'Runtime requires restart')); pending.delete(id); }
+    for (const job of expiredJobs.values()) clearTimeout(job.hangTimer);
     expiredJobs.clear();
     onFatal();
   }
@@ -627,11 +635,14 @@ export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 150
     if (message.fatal) { poison(); return; }
     if (message.started) {
       const id = Number(message.started), job = pending.get(id);
-      if (expiredJobs.has(id)) poison();
-      else if (job) job.started = true;
+      const late = expiredJobs.get(id);
+      if (late) watchHang(late, Date.now());
+      else if (job) { job.started = true; job.startedAt = Date.now(); }
       return;
     }
-    if (expiredJobs.has(message.id)) { expiredJobs.delete(message.id); return; }
+    if (expiredJobs.has(message.id)) {
+      clearTimeout(expiredJobs.get(message.id).hangTimer); expiredJobs.delete(message.id); return;
+    }
     const job = pending.get(message.id);
     if (!job) return;
     clearTimeout(job.timer); pending.delete(message.id);
@@ -640,6 +651,9 @@ export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 150
   });
   worker.on('error', error => poison(error));
   worker.on('exit', () => poison(err('closed', 'Runtime exited')));
+  function watchHang(job, startedAt) {
+    job.hangTimer ||= setTimeout(() => poison(), Math.max(1, startedAt + hangMs - Date.now()));
+  }
   function dispatch(route, body, deadline, fatalOnTimeout) {
     if (poisoned) return Promise.reject(err('poisoned', 'Runtime requires restart'));
     const id = ++serial;
@@ -647,12 +661,12 @@ export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 150
       const timer = setTimeout(() => {
         const job = pending.get(id);
         pending.delete(id); expired++; reject(err('deadline', 'Runtime absolute deadline expired'));
-        if (fatalOnTimeout && job?.started) poison();
-        else if (fatalOnTimeout) {
-          // Keep a bounded tombstone until the runtime acknowledges/removes the
-          // job. A late started message closes the cancellation/start race.
+        if (fatalOnTimeout && job) {
+          // Keep a bounded tombstone until the runtime answers. A started job gets the
+          // rest of its hang allowance; an unstarted one is cancelled.
           expiredJobs.set(id, job);
-          worker.postMessage({ cancel_id: String(id) });
+          if (job.started) watchHang(job, job.startedAt);
+          else worker.postMessage({ cancel_id: String(id) });
         }
       }, Math.max(1, deadline - Date.now()));
       pending.set(id, { resolve: resolveJob, reject, timer, route, started: false });
@@ -691,6 +705,7 @@ export function createRuntimeProxy(worker, { onFatal = () => {}, startupMs = 150
       if (poisoned) return;
       poisoned = true; void worker.terminate();
       for (const job of pending.values()) { clearTimeout(job.timer); job.reject(err('closed', 'Runtime closed')); }
+      for (const job of expiredJobs.values()) clearTimeout(job.hangTimer);
       pending.clear(); expiredJobs.clear();
     },
   };
@@ -707,7 +722,7 @@ async function main() {
   const service = createRuntimeProxy(worker, { startupMs: Number(process.env.CLAUDE_NOTE_RECALL_STARTUP_MS) || 15000, onFatal: () => { fatalTimer ||= setTimeout(() => process.exit(75), 100); } });
   await service.ready;
   const server = createHttpServer(service);
-  server.requestTimeout = 10000; server.headersTimeout = 10000;
+  server.requestTimeout = 28000; server.headersTimeout = 10000;
   server.listen(Number(portArg || 8182), '127.0.0.1', () => console.error(`claude-note recall server on 127.0.0.1:${server.address().port} (QMD ${PIN}; models load from existing cache on demand)`));
   process.once('SIGTERM', () => { service.close(); server.close(); process.exit(0); });
 }

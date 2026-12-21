@@ -80,9 +80,9 @@ test('SDK fallback widens finitely and remains observably partial', async () => 
   service.close();
 });
 
-test('finite queue expires pending work and a model deadline never admits concurrent models', async () => {
+test('finite queue expires pending work and a hung model call never admits concurrent models', async () => {
   let modelCalls = 0, fatal = 0;
-  const service = createRecallService({ lexical: lex(), queueLimit: 1, maxRequestMs: 200,
+  const service = createRecallService({ lexical: lex(), queueLimit: 1, maxRequestMs: 200, hangMs: 150,
     store: { searchVector: async () => { modelCalls++; await new Promise(() => {}); } }, llm: {}, onFatal: () => fatal++ });
   const first = service.request('/search', { rungs: ['retry'], question: 'retry', deadline_at_ms: Date.now() + 100 });
   await sleep(5);
@@ -164,30 +164,34 @@ test('production proxy deadline stays responsive when native runtime blocks its 
     parentPort.postMessage({ready:true,manifest:{ok:true,lexical_ready:true}});
     parentPort.on('message',msg=>{parentPort.postMessage({started:msg.body.request_id}); while(true){} });`, { eval: true });
   let fatal = 0;
-  const proxy = createRuntimeProxy(worker, { onFatal: () => fatal++ });
+  const proxy = createRuntimeProxy(worker, { onFatal: () => fatal++, hangMs: 120 });
   await proxy.ready;
   const began = Date.now();
   await assert.rejects(proxy.request('/search', { question: 'blocked public fixture', deadline_at_ms: Date.now() + 50 }), e => e.code === 'deadline');
-  assert.ok(Date.now() - began < 250);
+  assert.ok(Date.now() - began < 110);
+  assert.equal(fatal, 0, 'an expired client deadline alone is not a hang');
+  await sleep(150);
   assert.equal(fatal, 1);
   assert.equal(proxy.capabilities().ok, false);
   await assert.rejects(proxy.request('/search', {}), e => e.code === 'poisoned');
   proxy.close();
 });
 
-test('late start after queued expiry poisons runtime; acknowledged never-started cancellation does not', async () => {
+test('late start after queued expiry is watched for a hang; acknowledged never-started cancellation does not', async () => {
   class FixtureWorker extends EventEmitter {
     sent = [];
     postMessage(message) { this.sent.push(message); }
     terminate() { return Promise.resolve(); }
   }
   const late = new FixtureWorker(); let fatal = 0;
-  const proxy = createRuntimeProxy(late, { onFatal: () => fatal++ });
+  const proxy = createRuntimeProxy(late, { onFatal: () => fatal++, hangMs: 20 });
   late.emit('message', { ready: true, manifest: { ok: true } }); await proxy.ready;
   await assert.rejects(proxy.request('/search', { deadline_at_ms: Date.now() + 10 }), e => e.code === 'deadline');
   const expiredID = late.sent[0].id;
   assert.equal(proxy.capabilities().queue.pending, 1);
   late.emit('message', { started: String(expiredID) });
+  assert.equal(fatal, 0);
+  await sleep(40);
   assert.equal(fatal, 1); assert.equal(proxy.capabilities().ok, false); proxy.close();
   const cancelled = new FixtureWorker(); let cleanFatal = 0;
   const clean = createRuntimeProxy(cancelled, { onFatal: () => cleanFatal++ });
@@ -305,11 +309,20 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
     assert.deepEqual(job, { state: 'rejected', code: 'closed', settlements: 1 });
     assert.equal(proxy.capabilities().index.generation, 'initial');
   });
-  await run('started request deadline poisons without replacing owner', async ({ make, advance, wallNow }) => {
+  await run('started request deadline rejects the client but keeps the owner', async ({ make, advance, wallNow }) => {
+    const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
+    const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
+    const id = worker.sent[0].id; worker.emit('message', { started: String(id) }); await advance(10);
+    assert.equal(job.code, 'deadline'); assert.equal(job.settlements, 1);
+    await advance(14000); worker.emit('message', { id, error: 'deadline' }); await flush(); await advance(5000);
+    assert.equal(proxy.capabilities().ok, true); assert.equal(worker.terminations, 0); assert.equal(fatal(), 0);
+  });
+  await run('request running past the hang limit poisons without replacing owner', async ({ make, advance, wallNow }) => {
     const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
     const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
     worker.emit('message', { started: String(worker.sent[0].id) }); await advance(10);
-    assert.equal(job.code, 'deadline'); assert.equal(job.settlements, 1);
+    await advance(14989); assert.equal(fatal(), 0); await advance(2);
+    assert.equal(job.settlements, 1);
     await assert.rejects(proxy.request('/search', {}), error => error.code === 'poisoned');
     assert.equal(worker.terminations, 1); assert.equal(fatal(), 1); assert.equal(worker.sent.length, 1);
   });
@@ -321,11 +334,12 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
     assert.equal(job.code, 'deadline'); assert.equal(proxy.capabilities().queue.pending, 0);
     assert.equal(proxy.capabilities().ok, true); assert.equal(worker.terminations, 0); assert.equal(fatal(), 0);
   });
-  await run('late start after queued expiry poisons owner', async ({ make, advance, wallNow }) => {
+  await run('late start after queued expiry is hang-watched', async ({ make, advance, wallNow }) => {
     const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
     const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
     const id = worker.sent[0].id; await advance(10); worker.emit('message', { started: String(id) }); await flush();
-    assert.equal(job.code, 'deadline'); assert.equal(worker.terminations, 1); assert.equal(fatal(), 1);
+    assert.equal(job.code, 'deadline'); assert.equal(fatal(), 0);
+    await advance(15000); assert.equal(worker.terminations, 1); assert.equal(fatal(), 1);
     assert.equal(proxy.capabilities().ok, false);
   });
   await run('exit after ready rejects pending job', async ({ make, wallNow }) => {
