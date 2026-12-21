@@ -81,11 +81,88 @@ and readiness-transition regressions verify that degraded paths retain fusion
 order and visible history. These contracts do not independently trace native
 inference, SDK-internal token truncation or measured task benefit.
 
+The 2.1.12 metadata repair passed its installed public canary and a real nightly
+catch-up, but a subsequent fresh-runtime public canary exhausted the budget and
+was followed by a native abort during worker cleanup. The exact public source
+was returned; current vector/rerank readiness was not established. Both attempts
+are retained. The 2.1.13 containment retires the whole production process instead
+of tearing down the model worker environment. It preserves the existing query
+and startup budgets. The slow native stage remains unattributed, and cold
+reliability remains an open rollout gate.
+
+An October 20 instrumented two-document public fixture reached
+`loadLlamaRuntime` through the embedding path, then exhausted its six-second
+search budget without a terminal loader event. Reranking was skipped. The
+trace did not hit its event cap; whole-process retirement was followed by
+reap, both output-pipe EOFs and an empty owned process group. Runtime loading
+includes module import, backend discovery and initialization, so this evidence
+does not identify which inner operation was slow. Instrumentation, fixture and
+absolute model-file identifiers are part of its separate fingerprint; it does
+not establish production cold readiness or a memory benefit.
+
+Version 2.1.14 makes read-only freshness proof failures distinguishable with
+fixed safe reasons. Retained revisions absent, inactive or changed in the index
+remain unacknowledged. The patch neither prunes history nor reconciles external
+human edits, and retains the existing proof bounds and acknowledgement policy.
+
+Version 2.1.15 addresses a separate capture-storage defect: recovery importers
+persisted each complete growing transcript before extraction's delta checkpoint.
+Large source revisions now share immutable, source-scoped JSONL chunks. Versioned
+manifests reconstruct exact original bytes, queue preflight streams hashes, and
+citations retain real chunk lines plus the original full-revision identity.
+Every chunk inherits the full captured source's restrictive lineage before
+delivery; this never expands configured source audiences. New-store metadata,
+storage and disk-headroom admission are bounded. Existing evidence and receipts
+remain readable and are not pruned. A capture-only worker mode leaves synthesis
+requests pending without provider calls or retry consumption. These storage
+contracts do not establish cold native readiness or learned-memory benefit.
+
+Version 2.1.16 adds a 16 MiB aggregate persisted-record byte budget to pending
+event delivery, alongside the existing event count and 4 MiB individual record
+limits. Whole records resume on later polls; capture acknowledgements and
+corrupt-source blocking remain independent of delivery. This bounds serialized
+payload collected by a poll, not total RSS, parser/state-cache memory or native
+runtime allocations. No historical evidence is pruned by this limit.
+
+Version 2.1.24 reconciles the subsequent local recall and capture repairs.
+Capture-only workers keep retained journals, prioritize recent hook journals
+and supervise recovery in a separate child with sampled resource checks.
+Retention and legacy evidence verification stream their inputs. These bounds
+do not establish an OS memory reservation, process-tree containment or a hard
+parser memory cap. Historical missing evidence remains unacknowledged; neither
+current-event priority nor a retry delay repairs missing source revisions.
+Queue writers revalidate the locked inode before writing and after syncing, so
+retention cannot turn a queued append into a successful write to an unlinked
+file. Existing worker state and authored service resource settings are preserved.
+
+Recall can retain prepared local model contexts and vector pages, and its
+automatic path reserves time for bounded read-only keyword fallback and source
+verification. Runtime preparation shares the original 15-second startup lifetime;
+late completions cannot restore expired readiness. Query deadlines remain
+absolute. An incomplete server response stays visibly partial, and an empty
+partial search is unavailable rather than a complete miss. Public synthetic
+contracts establish these mechanisms, not production cold reliability, the
+cause of prior native failures, or learned-memory benefit. Any installed public
+query, host delivery and paired task outcomes need their own source-bound proof.
+
+Version 2.1.25 adds fixed primary SQLite error codes to capture failure reports.
+Only exact built-in SQLite exception classes with recognized integer primary
+codes receive authored names; exception-supplied names and messages stay redacted.
+This makes future failures distinguishable without replaying private imports.
+It does not identify the cause of an older unclassified DataError, change capture
+limits, or turn a partial import sweep into a clean heartbeat.
+
 The original 15-workstream research and A–F deliverables remain broader than
 these implementation contracts. Full task outcomes, each baseline's own learned
 memory across phases, dense-only comparison, evidence × extraction and
 consolidation-quality experiments are still open. Authored phase memories and
 selection fixtures are not a longitudinal learning result.
+
+Version 2.1.26 preserves bounded failure aggregates for every recovery source,
+even after the global diagnostic detail limit is full. Per-source omitted
+counts describe that source's own cap rather than its visibility in the global
+list. This diagnostic change neither reconstructs older omitted details nor
+changes capture admission, privacy, retention or clean-heartbeat semantics.
 
 The settled source passed 341 isolated Python 3.11 regressions and all 12 Node server contracts using the installed QMD SDK. The Sweat Assistant release checkout passed both TypeScript checks, 8,625 frontend tests and 714 Swift tests. Independent review fixes include source-origin privacy, claim dependency/conflict propagation, canonical passage anchors, index-generation acknowledgement and failed-answer denominators.
 
@@ -96,3 +173,34 @@ The final corrected public synthetic hybrid preflight returned the current contr
 Six fresh-context Codex responses, one public development task across six baselines, passed the trusted parent-side executable verifier (four generated inputs per response). All six baselines passed, including no memory; this smoke test establishes no measured memory benefit. Its provider/model identity and cost are unknown, so it is kept separate from Claude outcome history and cannot support trend comparisons.
 
 Two real Claude CLI pilots failed at the account's weekly quota before producing a structured answer. Those failures remain in the scheduled denominator. No unchanged provider retries will run before the reported October 17 reset. Full development/holdout task outcomes, real extraction, and actual host delivery remain rollout checks; simulated policy fixtures and direct process invocation do not establish them. A daily continuation checks the release, runs isolated regressions, and resumes the bounded public Claude evaluation when the account is available.
+
+
+Version 2.1.27 adds bounded supervisor attempt telemetry, separate from the last
+completed importer report and last clean `import-sweep.ok`. Fixed reasons expose
+admission deferral, child exit, resource stops and unconfirmed cleanup without
+source paths, exception messages or transcript content. Owner/thread observations
+and the latest actual attempt have separate times; shutdown cannot make an old
+attempt fresh. A recent record does not prove a live owner, an idle machine,
+retrieval or successful capture. Expected disk-measurement and child-start errors
+retain the original retry interval instead of ending the supervisor thread.
+
+The telemetry file is a small generated latest view with bounded counters per
+reported owner instance, not an all-attempt ledger. Strict schema and checksums
+refuse unknown/corrupt records and ordinary edits; checksums detect accidental
+changes, not a same-user actor recomputing a valid envelope. Unknown existing
+files remain untouched. Stop and cleanup status publication follows the control attempt. Admission and
+running updates use synchronous best-effort IO; filesystem calls have no hard OS
+latency guarantee. A persistence failure cannot establish a reap or clear the
+child handle. Stop reasons survive cleanup failures. Offline health reads are
+bounded and config-free. The 6 GiB reserve, 256 MiB sampled child-RSS threshold,
+30-second stop threshold and two-second cleanup grace remain unchanged. These
+contracts neither explain the original observed RSS nor establish total-memory
+bounds, all-source clean completion, native readiness or learned-memory benefit.
+
+The supervisor view uses one fixed exclusive pending slot, alongside its main
+snapshot and lock. Unknown crash residue or replaced/edited pending files remain
+untouched and make publication unavailable; ordinary write-failure cleanup can
+remove only the inode and exact bytes created by that write. Repeated interrupted
+attempts cannot add per-write UUID staging names. Lifecycle logging is also best
+effort: a failed log sink cannot turn an expected admission/start failure into a
+supervisor failure or skip owned-child cleanup.

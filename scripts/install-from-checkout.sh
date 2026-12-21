@@ -4,16 +4,17 @@
 #
 #   scripts/install-from-checkout.sh [--non-interactive] [--vault PATH] [--author EMAIL]
 #                                    [--push-agent] [--claude-hooks] [--codex-hooks]
-#                                    [--install-uv] [--source-ref REF]
+#                                    [--antigravity-hooks] [--install-uv] [--source-ref REF]
 #                                    [--python REQUEST]
 #                                    [--allow-dirty] [--allow-temp]
 #
 # The source tree is a git checkout or a bundled copy (for example the one the
 # Sweat app ships; a copy records its ref in a SOURCE_REF file). Without
 # --non-interactive this updates an existing install only: it replaces the
-# package, restarts existing worker/recall jobs, and never touches config.toml,
-# the vault or the worker plist. The installed ref is recorded in
+# package, restarts a running worker and existing recall jobs, and never touches
+# config.toml, the vault or the worker plist. The installed ref is recorded in
 # ~/.local/share/claude-note/installed-from.json.
+# A stopped or unloaded existing worker stays stopped.
 #
 #   --non-interactive  set up a new machine too: write config.toml if there is
 #                      none, create the vault (from vault-template) and install
@@ -24,6 +25,7 @@
 #   --push-agent       also (re)install the daily 03:00 `claude-note push` launchd job
 #   --claude-hooks     also add `claude-note enqueue` to ~/.claude/settings.json
 #   --codex-hooks      also add `claude-note enqueue` to ~/.codex/hooks.json
+#   --antigravity-hooks also install the Antigravity plugin & hooks in ~/.gemini/config/plugins/claude-note
 #   --install-uv       install uv (astral.sh standalone installer, ~/.local/bin,
 #                      shell profiles untouched) when it is missing
 #   --source-ref REF   the ref to record for a tree that is not a git checkout
@@ -67,8 +69,21 @@ xml_escape() {
         -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
 }
 
+# A loaded LaunchAgent may be deliberately idle. Only a running process owned
+# by this login is eligible for restart; querying a missing job is not an error.
+worker_launchd_status() {
+    if WORKER_STATUS="$(launchctl print "$WORKER_TARGET" 2>&1)"; then
+        return 0
+    fi
+    if [[ "$WORKER_STATUS" == *"Could not find service"* ]]; then
+        return 1
+    fi
+    echo "cannot determine worker service state: $WORKER_STATUS; installation remains incomplete" >&2
+    exit 1
+}
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-NON_INTERACTIVE=0 PUSH_AGENT=0 CLAUDE_HOOKS=0 CODEX_HOOKS=0 INSTALL_UV=0 ALLOW_DIRTY=0 ALLOW_TEMP=0
+NON_INTERACTIVE=0 PUSH_AGENT=0 CLAUDE_HOOKS=0 CODEX_HOOKS=0 ANTIGRAVITY_HOOKS=0 INSTALL_UV=0 ALLOW_DIRTY=0 ALLOW_TEMP=0
 VAULT="" AUTHOR="" SOURCE_REF="" PYTHON_REQUEST="" WORKER_STARTED=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -80,6 +95,7 @@ while [[ $# -gt 0 ]]; do
         --push-agent) PUSH_AGENT=1 ;;
         --claude-hooks) CLAUDE_HOOKS=1 ;;
         --codex-hooks) CODEX_HOOKS=1 ;;
+        --antigravity-hooks) ANTIGRAVITY_HOOKS=1 ;;
         --install-uv) INSTALL_UV=1 ;;
         --allow-dirty) ALLOW_DIRTY=1 ;;
         --allow-temp) ALLOW_TEMP=1 ;;
@@ -171,12 +187,16 @@ printf '{"path": "%s", "source": "%s", "repository": "%s", "branch": "%s", "comm
     > "$RECEIPT_TMP"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-note"
+has_synth_backend() {
+    command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1 || [[ -n "${GEMINI_API_KEY:-}" ]]
+}
+
 CONFIG="$CONFIG_DIR/config.toml"
 if [[ $NON_INTERACTIVE -eq 1 && ! -f "$CONFIG" ]]; then
     VAULT="${VAULT:-$HOME/Documents/claude-notes}"
     VAULT="${VAULT/#\~/$HOME}"
     [[ "$VAULT" != *\"* ]] || { echo "--vault must not contain a double quote" >&2; exit 2; }
-    command -v claude >/dev/null && MODE=route || MODE=log
+    has_synth_backend && MODE=route || MODE=log
     command -v qmd >/dev/null && QMD=true || QMD=false
     mkdir -p "$CONFIG_DIR"
     cat > "$CONFIG.tmp" <<EOF
@@ -185,9 +205,11 @@ if [[ $NON_INTERACTIVE -eq 1 && ! -f "$CONFIG" ]]; then
 
 vault_root = "$VAULT"
 
-# Synthesis mode: log | inbox | route ("log" when the claude CLI was missing at install)
+# Synthesis mode: log | inbox | route ("log" when no claude/codex/gemini backend was found at install)
+# backend: auto | claude | codex | gemini | antigravity
 [synthesis]
 mode = "$MODE"
+backend = "auto"
 
 [qmd]
 enabled = $QMD
@@ -197,13 +219,13 @@ EOF
     echo "Wrote $CONFIG (vault $VAULT, synthesis $MODE, qmd $QMD)"
 fi
 
-# A config this script wrote in "log" mode because the claude CLI was missing then
-# is switched to "route" once claude is present, or sessions never become notes.
+# A config this script wrote in "log" mode because no synthesis backend was present then
+# is switched to "route" once claude, codex, or gemini is present, or sessions never become notes.
 # A config a person wrote (no "written by" header) is left alone.
 if [[ -f "$CONFIG" ]] && grep -q 'written by install-from-checkout.sh' "$CONFIG" \
-    && grep -qE '^mode[[:space:]]*=[[:space:]]*"log"' "$CONFIG" && command -v claude >/dev/null; then
+    && grep -qE '^mode[[:space:]]*=[[:space:]]*"log"' "$CONFIG" && has_synth_backend; then
     sed -E 's|^mode[[:space:]]*=[[:space:]]*"log"|mode = "route"|' "$CONFIG" > "$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG"
-    echo "Synthesis switched from log to route (claude CLI found)"
+    echo "Synthesis switched from log to route (synthesis backend found)"
 fi
 
 if [[ -n "$AUTHOR" ]]; then
@@ -241,6 +263,9 @@ if [[ $NON_INTERACTIVE -eq 1 ]]; then
 
     if [[ "$(uname -s)" == "Darwin" ]]; then
         PLIST="$HOME/Library/LaunchAgents/com.claude-note.worker.plist"
+        WORKER_UID="$(id -u)"
+        WORKER_TARGET="gui/$WORKER_UID/com.claude-note.worker"
+        WORKER_INSTALLED=0
         mkdir -p "$VAULT_ROOT/.claude-note/tmp"
         if [[ ! -f "$PLIST" ]]; then
             mkdir -p "$HOME/Library/LaunchAgents"
@@ -263,9 +288,10 @@ if [[ $NON_INTERACTIVE -eq 1 ]]; then
 </plist>
 EOF
             echo "Installed $PLIST"
+            WORKER_INSTALLED=1
         fi
-        if ! launchctl print "gui/$(id -u)/com.claude-note.worker" >/dev/null 2>&1; then
-            if launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+        if [[ $WORKER_INSTALLED -eq 1 ]] && ! worker_launchd_status; then
+            if launchctl bootstrap "gui/$WORKER_UID" "$PLIST"; then
                 echo "Started the worker"; WORKER_STARTED=1
             else
                 echo "could not start the worker ($PLIST); claude-note status --json will show it" >&2
@@ -276,10 +302,26 @@ EOF
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ $WORKER_STARTED -eq 0 ]] && launchctl print "gui/$(id -u)/com.claude-note.worker" >/dev/null 2>&1; then
-        launchctl kickstart -k "gui/$(id -u)/com.claude-note.worker" \
-            || { echo "could not restart the worker; installation remains incomplete" >&2; exit 1; }
-        echo "Restarted the worker"
+    WORKER_UID="$(id -u)"
+    WORKER_TARGET="gui/$WORKER_UID/com.claude-note.worker"
+    if [[ $WORKER_STARTED -eq 0 ]]; then
+        if worker_launchd_status; then
+            WORKER_PID="$(printf '%s\n' "$WORKER_STATUS" | sed -nE 's/^[[:space:]]*pid = ([1-9][0-9]*)[[:space:]]*$/\1/p' | head -1)"
+            WORKER_PROCESS_UID=""
+            if [[ "$WORKER_PID" =~ ^[1-9][0-9]*$ ]] \
+                && printf '%s\n' "$WORKER_STATUS" | grep -qE '^[[:space:]]*state = running[[:space:]]*$'; then
+                WORKER_PROCESS_UID="$(ps -p "$WORKER_PID" -o uid= 2>/dev/null | tr -d '[:space:]')" || WORKER_PROCESS_UID=""
+            fi
+            if [[ "$WORKER_PROCESS_UID" == "$WORKER_UID" ]]; then
+                launchctl kickstart -k "$WORKER_TARGET" \
+                    || { echo "could not restart the worker; installation remains incomplete" >&2; exit 1; }
+                echo "Restarted the worker"
+            else
+                echo "Worker has no verified running process owned by this login; left unchanged"
+            fi
+        else
+            echo "Worker is unloaded; left stopped"
+        fi
     fi
     # Run through the newly installed package, never this checkout's Python.
     # The helper refreshes only an existing recall agent; it does not set one up.
@@ -304,6 +346,9 @@ if [[ $CLAUDE_HOOKS -eq 1 ]]; then
 fi
 if [[ $CODEX_HOOKS -eq 1 ]]; then
     "$BIN" install-codex-hooks
+fi
+if [[ $ANTIGRAVITY_HOOKS -eq 1 ]]; then
+    "$BIN" install-antigravity-hooks
 fi
 
 mv "$RECEIPT_TMP" "$STATE_DIR/installed-from.json"

@@ -94,6 +94,32 @@ class SourceImportError(RuntimeError):
         super().__init__(f'{source}: {self.failed} failed item(s); {queued} queued; {problems[0]}'[:1024])
 
 
+# Authored primary error names only; no exception-supplied names or messages.
+_SQLITE_PRIMARY_ERROR_NAMES = {
+    1: "SQLITE_ERROR", 2: "SQLITE_INTERNAL", 3: "SQLITE_PERM", 4: "SQLITE_ABORT",
+    5: "SQLITE_BUSY", 6: "SQLITE_LOCKED", 7: "SQLITE_NOMEM", 8: "SQLITE_READONLY",
+    9: "SQLITE_INTERRUPT", 10: "SQLITE_IOERR", 11: "SQLITE_CORRUPT", 12: "SQLITE_NOTFOUND",
+    13: "SQLITE_FULL", 14: "SQLITE_CANTOPEN", 15: "SQLITE_PROTOCOL", 16: "SQLITE_EMPTY",
+    17: "SQLITE_SCHEMA", 18: "SQLITE_TOOBIG", 19: "SQLITE_CONSTRAINT", 20: "SQLITE_MISMATCH",
+    21: "SQLITE_MISUSE", 22: "SQLITE_NOLFS", 23: "SQLITE_AUTH", 24: "SQLITE_FORMAT",
+    25: "SQLITE_RANGE", 26: "SQLITE_NOTADB", 27: "SQLITE_NOTICE", 28: "SQLITE_WARNING",
+}
+_SQLITE_ERROR_TYPES = (sqlite3.Error, sqlite3.InterfaceError, sqlite3.DatabaseError,
+    sqlite3.DataError, sqlite3.OperationalError, sqlite3.IntegrityError,
+    sqlite3.InternalError, sqlite3.ProgrammingError, sqlite3.NotSupportedError)
+
+
+def _sqlite_error_detail(error):
+    # Custom subclasses can execute arbitrary attribute properties. Ignore them,
+    # and omit unknown/extended codes rather than coercing untrusted attributes.
+    if not any(type(error) is allowed for allowed in _SQLITE_ERROR_TYPES):
+        return ""
+    code = getattr(error, "sqlite_errorcode", None)
+    if type(code) is not int or not 1 <= code <= 28:
+        return ""
+    return f": sqlite_errorcode={code}; sqlite_primary_name={_SQLITE_PRIMARY_ERROR_NAMES[code]}"
+
+
 def _source_problem(source, path, error):
     from .transcript_reader import TRANSCRIPT_LIMIT_ERROR, METADATA_LIMIT_ERROR
     safe_messages = {TRANSCRIPT_LIMIT_ERROR, METADATA_LIMIT_ERROR,
@@ -113,7 +139,7 @@ def _source_problem(source, path, error):
     label = json.dumps(str(path), ensure_ascii=True)
     if len(label) > 500:
         label = label[:450] + '...#' + hashlib.sha256(str(path).encode('utf-8', 'surrogatepass')).hexdigest()[:16]
-    return f'{source}: {label}: {type(error).__name__}{detail}'[:MAX_IMPORT_PROBLEM_CHARS]
+    return f'{source}: {label}: {type(error).__name__}{detail}{_sqlite_error_detail(error)}'[:MAX_IMPORT_PROBLEM_CHARS]
 
 
 def _finish_source(source, queued, errors, problems, report=None):
@@ -556,6 +582,11 @@ def sweep_cursor(seen: dict, since_ts: float, db_path: Path = None, *, problems=
             try:
                 row = db.execute('select value from cursorDiskKV where key=?', (key,)).fetchone()
                 value = row[0] if row else None
+                # Cursor leaves SQL NULL tombstones for deleted composers.
+                # They are not corrupt conversations or oversized payloads.
+                if row and value is None:
+                    _counter(local, 'skipped_deleted_composers')
+                    continue
                 if not isinstance(value, (str, bytes)) or len(value.encode() if isinstance(value, str) else value) > MAX_IMPORT_PAYLOAD_BYTES:
                     raise ValueError('Cursor source exceeds 256 MiB')
                 comp = json.loads(value) if value else None
@@ -627,8 +658,9 @@ def sweep_cursor(seen: dict, since_ts: float, db_path: Path = None, *, problems=
 # Codex rollouts not delivered by the hook
 # --------------------------------------------------------------------------
 
-def sweep_codex(seen: dict, since_ts: float, sessions_dir: Path = None, *, problems=None) -> int:
-    from .transcript_reader import check_transcript_size, codex_session_meta, read_transcript
+def sweep_codex(seen: dict, since_ts: float, sessions_dir: Path = None, *, problems=None,
+                report=None) -> int:
+    from .transcript_reader import capture_native_transcript, codex_session_meta, read_transcript
     from . import session_tracker, import_publication
 
     sessions_dir = sessions_dir or CODEX_SESSIONS
@@ -646,27 +678,28 @@ def sweep_codex(seen: dict, since_ts: float, sessions_dir: Path = None, *, probl
         if seen.get(key) == mtime:
             continue
         try:
-            check_transcript_size(path)
-            meta = codex_session_meta(path, strict=True)
+            captured = capture_native_transcript(path)
+            meta = codex_session_meta(path, captured, strict=True)
             session_id = meta.get("id")
             if meta.get("background"):
                 seen[key] = mtime
                 continue
-            if (key not in seen and session_tracker.get_state_file(session_id).exists()
+            if (captured is None and key not in seen and session_tracker.get_state_file(session_id).exists()
                     and not import_publication.has_history('codex', session_id)):
                 seen[key] = mtime  # the hook already delivered this session
                 continue
-            content = read_transcript(path)
+            content = read_transcript(path, captured_bytes=captured)
             _validate_native_content(content)
             if meta != codex_session_meta(path, content._source_bytes, strict=True):
                 raise ValueError('Native source metadata changed before capture')
             if content.user_prompts and content.assistant_texts:
                 queued += _enqueue(session_id, path, meta.get("cwd", ""), content.user_prompts[0], "codex",
-                                   raw=content._source_bytes, origin_sources=[str(path.absolute())])
+                                   raw=content._source_bytes, origin_sources=[str(path.absolute())],
+                                   logical_revision=content.coverage.get('native_projection', {}).get('revision'))
             seen[key] = mtime
         except Exception as error:
             errors.append(_source_problem('codex', path, error))
-    return _finish_source('codex', queued, errors, problems)
+    return _finish_source('codex', queued, errors, problems, report)
 
 
 def _claude_code_meta(path: Path, raw=None) -> dict:
@@ -691,7 +724,7 @@ def _claude_code_meta(path: Path, raw=None) -> dict:
 
 
 def sweep_claude_code(seen: dict, since_ts: float, projects_dir: Path = None,
-                      limit: int = CLAUDE_CODE_MAX_PER_SWEEP, *, problems=None) -> int:
+                      limit: int = CLAUDE_CODE_MAX_PER_SWEEP, *, problems=None, report=None) -> int:
     """Queue interactive Claude Code sessions the hook did not deliver.
 
     Scripted runs (`claude -p`, the SDK: entrypoint `sdk-*`) are skipped: they
@@ -700,7 +733,7 @@ def sweep_claude_code(seen: dict, since_ts: float, projects_dir: Path = None,
     transcripts live one level deeper and are not globbed. Newest first, at most
     `limit` per sweep; the rest stay unseen for the next sweep.
     """
-    from .transcript_reader import check_transcript_size, read_transcript
+    from .transcript_reader import capture_native_transcript, read_transcript
     from . import session_tracker, import_publication
 
     projects_dir = projects_dir or CLAUDE_PROJECTS
@@ -723,27 +756,28 @@ def sweep_claude_code(seen: dict, since_ts: float, projects_dir: Path = None,
             break
         key = f"claude-code:{path.stem}"
         try:
-            check_transcript_size(path)
-            meta = _claude_code_meta(path)
+            captured = capture_native_transcript(path)
+            meta = _claude_code_meta(path, captured)
             session_id = meta.get("id") or path.stem
             if str(meta.get("entrypoint", "")).startswith("sdk"):
                 seen[key] = mtime
                 continue
-            if (key not in seen and session_tracker.get_state_file(session_id).exists()
+            if (captured is None and key not in seen and session_tracker.get_state_file(session_id).exists()
                     and not import_publication.has_history('claude-code', session_id)):
                 seen[key] = mtime  # the hook already delivered this session
                 continue
-            content = read_transcript(path)
+            content = read_transcript(path, captured_bytes=captured)
             _validate_native_content(content)
             if meta != _claude_code_meta(path, content._source_bytes):
                 raise ValueError('Native source metadata changed before capture')
             if content.user_prompts and content.assistant_texts:
                 queued += _enqueue(session_id, path, meta.get("cwd", ""), content.user_prompts[0], "claude-code",
-                                   raw=content._source_bytes, origin_sources=[str(path.absolute())])
+                                   raw=content._source_bytes, origin_sources=[str(path.absolute())],
+                                   logical_revision=content.coverage.get('native_projection', {}).get('revision'))
             seen[key] = mtime
         except Exception as error:
             errors.append(_source_problem('claude-code', path, error))
-    return _finish_source('claude-code', queued, errors, problems)
+    return _finish_source('claude-code', queued, errors, problems, report)
 
 
 # --------------------------------------------------------------------------
@@ -766,15 +800,17 @@ def _sweep(since: Optional[datetime] = None, zips: Iterable[Path] = ()) -> dict:
     seen = _load_seen()
     since_ts = _since(seen, since)
     counts, problems = {}, ImportProblems()
-    reports = {'zips': {}, 'cursor': {}}
+    reports = {name: {} for name in ('zips', 'cursor', 'codex', 'claude-code')}
     for name, fn in (("zips", lambda: sweep_zips(seen, problems, report=reports['zips'])),
                      ("cursor", lambda: sweep_cursor(seen, since_ts, problems=problems, report=reports['cursor'])),
-                     ("codex", lambda: sweep_codex(seen, since_ts, problems=problems)),
-                     ("claude-code", lambda: sweep_claude_code(seen, since_ts, problems=problems))):
+                     ("codex", lambda: sweep_codex(seen, since_ts, problems=problems, report=reports['codex'])),
+                     ("claude-code", lambda: sweep_claude_code(seen, since_ts, problems=problems, report=reports['claude-code']))):
         try:
             counts[name] = fn()
         except SourceImportError as error:
             counts[name] = error.queued
+            reports[name].update(queued_sessions=error.queued, failed_items=error.failed,
+                                 problem_details_omitted=error.omitted_problem_details)
             failures = ImportProblems()
             failures.extend(error.problems)
             failures.total = error.failed
@@ -782,6 +818,9 @@ def _sweep(since: Optional[datetime] = None, zips: Iterable[Path] = ()) -> dict:
         except Exception as error:  # one broken source must not stop the others
             counts[name] = 0
             problems.append(_source_problem(name, name, error))
+            # This records the one escaped source error, not an estimate of
+            # unexamined items. Keep it visible even after detail saturation.
+            reports[name].update(queued_sessions=0, failed_items=1, problem_details_omitted=0)
         _save_seen(seen)
     for zip_path in zips:
         reports[str(zip_path)] = {}

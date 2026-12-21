@@ -5,7 +5,7 @@
 * registers the vault (and, optionally, Claude Code's own per-project memories
   and agent rule files) as QMD collections, so one index spans them;
 * installs the recall hook (UserPromptSubmit) and the failure sentinel
-  (PostToolUse / PostToolUseFailure on Bash) next to the capture hooks;
+  (PostToolUse on Bash, plus PostToolUseFailure on Claude Code) next to the capture hooks;
 * adds a short "recall before action" rule to the agent instruction files, so
   agents also search deliberately when the automatic lookup misses;
 * schedules an hourly `claude-note refresh` (text index, then vectors) with a
@@ -23,6 +23,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -114,15 +115,15 @@ def _has_command(groups: list, needle: str) -> bool:
 
 
 def install_hooks(path: Path, exe: str, *, codex: bool = False, dry_run: bool = False) -> list[str]:
-    """Add recall (and, for Claude Code, the sentinel). Idempotent; backs up first."""
+    """Add the recall and sentinel hooks. Idempotent; backs up first."""
     data = json.loads(path.read_text()) if path.exists() else {}
     hooks = data.setdefault("hooks", {})
     wanted = [("UserPromptSubmit", None, f"{exe} hook recall", 10,
                "Notes vault: recall prior knowledge for this prompt")]
-    if not codex:
-        for event in ("PostToolUse", "PostToolUseFailure"):
-            wanted.append((event, "Bash", f"{exe} hook sentinel", 10,
-                           "Notes vault: look up known fixes for a failed command"))
+    # Codex has no PostToolUseFailure: its PostToolUse also fires for failed commands.
+    for event in ("PostToolUse",) if codex else ("PostToolUse", "PostToolUseFailure"):
+        wanted.append((event, "Bash", f"{exe} hook sentinel", 10,
+                       "Notes vault: look up known fixes for a failed command"))
     added = []
     for event, matcher, command, timeout, status in wanted:
         groups = hooks.setdefault(event, [])
@@ -387,6 +388,7 @@ def refresh(embed: bool = True, update_timeout: int = 900, embed_timeout: int = 
         HEARTBEAT.write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") + "\n")
         _log(f"OK {'update+embed' if embed else 'update'} in {time.monotonic() - started:.0f}s")
         _daily_eval()
+        _maybe_dream()
         return 0
     finally:
         try:
@@ -420,6 +422,20 @@ def _daily_eval() -> None:
         _log(f"EVAL right note injected {m.get('hit_at_k', 0):.0%} (test, {m.get('positives', 0)} questions)")
     except Exception as exc:  # noqa: BLE001 - the refresh already succeeded
         _log(f"EVAL skipped: {type(exc).__name__}")
+
+
+def _maybe_dream() -> None:
+    """Optionally refresh `_profile.md` and `_ledger.md` when `[dream] enabled = true`.
+    Failures are logged, never raised."""
+    try:
+        from . import config, dream
+        if not getattr(config, "DREAM_ENABLED", False):
+            return
+        use_llm = bool(getattr(config, "DREAM_USE_LLM", False))
+        _, _, count = dream.dream_directory(config.VAULT_ROOT, use_llm=use_llm)
+        _log(f"DREAM updated ({count} notes, llm={use_llm})")
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - the refresh already succeeded
+        _log(f"DREAM skipped: {type(exc).__name__}")
 
 
 def existing_refresh_job() -> Optional[Path]:
@@ -488,6 +504,7 @@ def install_eval_agent(exe: str, dry_run: bool = False, hour: int = 4, minute: i
   <key>Label</key><string>{EVAL_LABEL}</string>
   <key>ProgramArguments</key><array>{args}</array>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>{hour}</integer><key>Minute</key><integer>{minute}</integer></dict>
+  <key>RunAtLoad</key><true/>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
   <key>WorkingDirectory</key><string>{SHARE}</string>
@@ -514,13 +531,65 @@ def qmd_major(exe: str) -> int:
         return 0
 
 
+def wrapper_targets(qmd: str) -> list[Path]:
+    """Absolute paths a small shell wrapper execs. Installers often put a script such as
+    `exec "/…/nvm/…/bin/node" "/…/node_modules/@tobilu/qmd/bin/qmd" "$@"` on PATH; the SDK
+    and the node QMD's native modules were built for are where it points, not beside it."""
+    try:
+        with Path(qmd).resolve().open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return []
+    if not head.startswith(b"#!") or b"\0" in head:
+        return []
+    out = []
+    lines = head.decode("utf-8", "replace").splitlines()
+    if len(head) == 4096 and not head.endswith((b"\n", b"\r")):
+        lines = lines[:-1]  # never interpret a command fragment cut off by the read limit
+    for line in lines[1:]:
+        if not re.match(r"\s*exec\s", line):
+            continue
+        # Read literal arguments, never evaluate a shell. In particular, a quoted
+        # installation directory may contain spaces. Unsupported expansion cannot
+        # establish either the package or its ABI-compatible executable.
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<>()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        arguments = []
+        try:
+            for argument in lexer:
+                if argument.startswith("#"):
+                    break
+                if (any(c in argument for c in "$`") and argument != "$@"
+                        or argument and all(c in ";&|<>()" for c in argument)):
+                    raise ValueError("nonliteral launcher argument")
+                arguments.append(argument)
+        except ValueError:
+            continue
+        for raw in arguments[1:]:
+            target = Path(raw)
+            if target.is_absolute() and target.is_file() and target not in out:
+                out.append(target)
+    return out
+
+
+def wrapper_node(qmd: str) -> Optional[str]:
+    """The node a QMD wrapper runs, when it names one."""
+    for target in wrapper_targets(qmd):
+        if target.name == "node" and os.access(target, os.X_OK):
+            return str(target)
+    return None
+
+
 def qmd_sdk(qmd: str) -> Optional[Path]:
-    """The QMD 2.x SDK entry (dist/index.js) of the installed `qmd`, found from its executable."""
+    """The QMD 2.x SDK entry (dist/index.js) of the installed `qmd`, found from its executable
+    or, for a wrapper script, from what it execs."""
     try:
         real = Path(qmd).resolve()
     except OSError:
         return None
-    for parent in [real.parent, *real.parents][:6]:
+    starts = [real] + [t.resolve() for t in wrapper_targets(qmd) if t.name != "node"]
+    for parent in [p for start in starts for p in [start.parent, *start.parents][:6]]:
         for cand in (parent / "node_modules" / "@tobilu" / "qmd" / "dist" / "index.js", parent / "dist" / "index.js"):
             if cand.is_file() and (cand.parent / "llm.js").is_file():
                 return cand
@@ -576,7 +645,7 @@ def install_server_agent(qmd: str, port: int = 8182, dry_run: bool = False, *, p
     if qmd_major(qmd) < 2:
         return "skipped: QMD 2.x needed for search by meaning (`npm i -g @tobilu/qmd`); recall uses keywords only"
     sdk = qmd_sdk(qmd)
-    node = real_node()
+    node = wrapper_node(qmd) or real_node()
     if not sdk or not node:
         return "skipped: could not find QMD's SDK or node; recall uses keywords only"
     server = Path(__file__).with_name("recall_server.mjs")
@@ -593,7 +662,7 @@ def install_server_agent(qmd: str, port: int = 8182, dry_run: bool = False, *, p
     plist = HOME / "Library" / "LaunchAgents" / f"{SERVER_LABEL}.plist"
     body = {"Label": SERVER_LABEL, "ProgramArguments": [node, str(server), str(sdk), str(port)],
             "EnvironmentVariables": {"QMD_METAL_KEEP_RESIDENCY": "1"}, "KeepAlive": True,
-            "RunAtLoad": True, "Nice": 5, "StandardOutPath": "/dev/null",
+            "RunAtLoad": True, "ProcessType": "Interactive", "Nice": 0, "StandardOutPath": "/dev/null",
             "StandardErrorPath": str(SHARE / "recall-server.err")}
     if previous is not None:
         arguments = _server_arguments(previous)
@@ -602,6 +671,11 @@ def install_server_agent(qmd: str, port: int = 8182, dry_run: bool = False, *, p
         body['EnvironmentVariables'] = {"QMD_METAL_KEEP_RESIDENCY": "1", **previous.get('EnvironmentVariables', {})}
         if 'Program' in previous:
             body['Program'] = node
+        # A value matching an old installer default is still owner configuration.
+        # Apply new resource defaults only to a new agent, preserving absence too.
+        for key in ('Nice', 'ProcessType'):
+            if key not in previous:
+                body.pop(key, None)
     if dry_run:
         return f"would install {plist.name} (127.0.0.1:{port})"
     if plist.is_symlink():
@@ -707,6 +781,11 @@ def cmd_setup(args) -> int:
         added = install_hooks(codex_hooks, exe, codex=True, dry_run=dry)
         print(f"   Codex ({codex_hooks}): " + (", ".join(added) if added else "already installed"))
         print("   Codex runs new hooks only after you trust them (`codex`, accept the prompt).")
+    if getattr(args, "antigravity", False):
+        from .antigravity import install_antigravity_plugin
+        agy_plugin = Path(getattr(args, "antigravity_plugin", "~/.gemini/config/plugins/claude-note")).expanduser()
+        added = install_antigravity_plugin(agy_plugin, exe, include_rules=not args.no_rules, dry_run=dry)
+        print(f"   Antigravity ({agy_plugin}): " + (", ".join(added) if added else "already installed"))
 
     print("\n3. Recall rule in agent instructions")
     if not args.no_rules:
@@ -835,11 +914,16 @@ def probe_loop(exe: list[str]) -> list[tuple[str, bool, str]]:
         vault = tmp / "vault"
         vault.mkdir()
         (vault / "doctor-canary.md").write_text(CANARY)
+        probe_cfg = tmp / "config"
+        probe_cfg.mkdir()
+        env = {**os.environ, "XDG_CONFIG_HOME": str(probe_cfg),
+               "CLAUDE_NOTE_RECALL_INDEX": index, "CLAUDE_NOTE_RECALL": "on",
+               "CLAUDE_NOTE_RECALL_ENGINE": "cli", "CLAUDE_NOTE_RECALL_LOG": "0"}
         subprocess.run([q, "--index", index, "collection", "add", str(vault), "--name", "canary",
                         "--mask", "**/*.md"], capture_output=True, text=True, timeout=120,
-                       stdin=subprocess.DEVNULL)
-        env = {**os.environ, "CLAUDE_NOTE_RECALL_INDEX": index, "CLAUDE_NOTE_RECALL": "on",
-               "CLAUDE_NOTE_RECALL_LOG": "0"}
+                       stdin=subprocess.DEVNULL, env=env)
+        subprocess.run([q, "--index", index, "update"], capture_output=True, text=True,
+                       timeout=120, stdin=subprocess.DEVNULL, env=env)
         t0 = time.monotonic()
         ctx = _hook(exe, "recall", {"hook_event_name": "UserPromptSubmit", "prompt":
                     "Why are customers charged twice when a payment request is retried?", "cwd": str(tmp)}, env)
@@ -889,6 +973,13 @@ def cmd_doctor(args) -> int:
         parts = [k for k, v in st.items() if v]
         ok = st["recall"] and (st["sentinel"] or label == "Codex")
         rows.append(("configured", f"{label} hooks", ok, ", ".join(parts) or "none"))
+    agy_path = Path(getattr(args, "antigravity_plugin", "~/.gemini/config/plugins/claude-note")).expanduser()
+    if agy_path.exists():
+        from .antigravity import antigravity_hooks_status
+        st = antigravity_hooks_status(agy_path)
+        parts = [k for k, v in st.items() if v]
+        ok = st["recall"] and st["sentinel"] and st["capture"]
+        rows.append(("configured", "Antigravity hooks", ok, ", ".join(parts) or "none"))
     age = None
     for hb in (HEARTBEAT, Path("/var/tmp/heartbeats/qmd-refresh.ok")):
         if hb.exists():

@@ -418,6 +418,7 @@ def synthesize_session(
     cwd: str = "",
     model: str = None,
     timeout: int = None,
+    backend: str = None,
 ) -> Optional[knowledge_pack.KnowledgePack]:
     """
     Synthesize a session into a KnowledgePack.
@@ -432,6 +433,9 @@ def synthesize_session(
     Returns:
         KnowledgePack or None on failure
     """
+    from .synthesis_schedule import remaining
+    if remaining(config.SYNTH_RESUME_AFTER):
+        raise RuntimeError(f"Synthesis deferred until {config.SYNTH_RESUME_AFTER}")
     if model is None:
         model = config.SYNTH_MODEL
     if timeout is None:
@@ -442,25 +446,51 @@ def synthesize_session(
     time_str = now.strftime("%H:%M:%S")
     prompt = build_synthesis_prompt(transcript, vault_index, cwd=cwd, date=date)
 
-    # Call claude CLI in print mode
+    # Call synthesis backend (Claude Code, Codex, or Gemini/Antigravity)
     # Disable hooks to prevent recursion
+    from . import llm_backend
     env = egress.model_env()
     prompt = egress.prepare(prompt, audience="model", sources=transcript_reader.derivation_sources(transcript, cwd))
+    raw_backend = (backend or getattr(config, "SYNTH_BACKEND", "auto") or "auto").strip().lower()
+    resolved_backend = llm_backend.resolve_backend(raw_backend, env=env)
 
     try:
         with tempfile.TemporaryDirectory(prefix="claude-note-extract-") as directory:
-            # The prompt goes on stdin: a long session's prompt exceeds Linux's
-            # 128 KiB limit for a single argument (E2BIG, "Argument list too long").
-            result = subprocess.run(
-                egress.model_command(_claude_bin(), "", model=model)[:-1],
-                input=prompt, capture_output=True, text=True, env=env, cwd=directory,
-                timeout=timeout,
-            )
+            if resolved_backend == "claude":
+                try:
+                    # The prompt goes on stdin: a long session's prompt exceeds Linux's
+                    # 128 KiB limit for a single argument (E2BIG, "Argument list too long").
+                    result = subprocess.run(
+                        egress.model_command(_claude_bin(), "", model=model)[:-1],
+                        input=prompt, capture_output=True, text=True, env=env, cwd=directory,
+                        timeout=timeout,
+                    )
+                    if result.returncode != 0:
+                        raise RuntimeError(f"Claude CLI failed: {result.stderr}")
+                    raw_output = result.stdout
+                except (FileNotFoundError, RuntimeError) as exc:
+                    if raw_backend != "auto":
+                        raise
+                    raw_output = llm_backend.run_fallbacks(
+                        prompt,
+                        failed="claude",
+                        primary_error=exc,
+                        model=model,
+                        timeout=timeout,
+                        cwd=directory,
+                        env=env,
+                    )
+            else:
+                raw_output = llm_backend.run_prompt(
+                    prompt,
+                    model=model,
+                    backend=raw_backend,
+                    timeout=timeout,
+                    cwd=directory,
+                    env=env,
+                )
 
-        if result.returncode != 0:
-            raise RuntimeError(f"Claude CLI failed: {result.stderr}")
-
-        pack = parse_knowledge_pack(result.stdout)
+        pack = parse_knowledge_pack(raw_output)
 
         # Set the time (Claude doesn't return this, we set it ourselves)
         pack.session_id = transcript.session_id

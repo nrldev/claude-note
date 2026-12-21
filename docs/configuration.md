@@ -44,6 +44,7 @@ The model string above is the existing code default, not a claim about the newes
 | `author` | Resolved | Human provenance. Resolution: environment → TOML → optional Foresyn config → global git email. |
 | `synthesis.mode` | `route` | `log` records sessions; `inbox` synthesizes into review inbox; `route` applies structured note operations. |
 | `synthesis.timeout` | `300` | Timeout for the synthesis subprocess. |
+| `synthesis.resume_after` | Empty | ISO timestamp with timezone for a provider cooldown. Capture continues; background and forced synthesis defer without consuming retries, then resume when the timestamp expires. `CLAUDE_NOTE_RESUME_AFTER` overrides TOML. |
 | `qmd.enabled` | `true` | Enables optional retrieval when QMD is available. |
 | `qmd.collection` | Empty | Exact registered collection for this vault. Empty disables QMD prompt injection and semantic ingestion merges. |
 | `qmd.search_mode` | `keyword` | BM25 synthesis retrieval; `vector` explicitly enables embedding search. |
@@ -67,14 +68,17 @@ These sections are read without loading the rest of the config, so hooks work ev
 ```toml
 [recall]
 enabled = true
+engine = "auto"               # local semantic server first, then bounded CLI fallback
+vector = true                 # search by meaning as well as keywords
+rerank = true                 # rank exact source passages with the local model
 collections = []               # QMD collections to search; empty = all
 memory_collections = []        # searched separately, placed first (e.g. ["agentmem"])
 inject = 4                     # notes per prompt
 memory_slots = 2               # how many of those may be memories
 search_n = 10                  # results requested per query
-timeout = 6                    # seconds per qmd call (wall clock)
+timeout = 6                    # upper bound per adapter call (wall clock)
 budget = 8                     # seconds for the whole recall
-min_prompt = 15                # shorter prompts are not searched
+min_prompt = 15                # legacy setting; specific short prompts remain searchable
 max_terms = 10
 snippet_chars = 260
 index = ""                     # qmd --index name; "" = default
@@ -96,6 +100,12 @@ advice = "Local Postgres is not running."
 
 Environment: `CLAUDE_NOTE_RECALL=off` disables recall; `CLAUDE_NOTE_RECALL_INDEX` selects a QMD
 index; `CLAUDE_NOTE_RECALL_LOG=0` stops logging (the doctor's probes use it).
+
+`engine = "auto"` reserves part of the total budget for CLI fallback and source verification.
+An adapter can therefore receive less than `timeout`. `engine = "server"` requires the semantic
+server; `engine = "cli"` searches keywords only. Subject-free follow-ups such as "fix it" are
+skipped so they do not inject unrelated notes; a specific short subject such as "codex hooks"
+still runs recall.
 
 The optional push adapter reads its destination and credentials from `~/.foresyn/config.json`; do not put credentials in this repository or notes. See [shared-system boundaries](current-system.md).
 
@@ -137,6 +147,51 @@ was recorded cannot be reconstructed automatically. Inspect and reconcile those 
 
 Normalized chat imports retain the original export ZIP or native database as a restrictive
 origin. Granting the generated transcript folder cannot override a deny on that origin.
+
+Codex stores different projects together. To authorize only one project, add a `project`
+predicate to its transcript rule instead of granting the whole session store:
+
+```toml
+[[egress.rules]]
+source = "/Users/owner/.codex/sessions/*"
+project = "/Users/owner/Documents/approved-project"
+native = "codex"
+audiences = ["local", "host", "model"]
+```
+
+The predicate requires a regular, singly linked `.jsonl` source whose strict first
+record is native Codex `session_meta` and whose `payload.cwd` resolves to that exact
+project or a descendant. Missing, oversized, duplicate-key or malformed metadata,
+source symlinks and neighboring projects receive no grant. This is a source selection
+rule; every source, authored privacy restriction and transitive ancestor is still
+checked before egress. Imported snapshot sources need their own matching rule.
+`native = "codex"` requires the first-record native proof directly, without a
+provenance fallback. A native Codex source declaring another working directory cannot
+borrow project ancestry in a note or snapshot either.
+
+The same predicate can select generated notes and captured snapshots by complete
+provenance. Every leaf of their bounded, acyclic recorded and visible ancestry must
+resolve inside the project, satisfy the native Codex predicate, or match an explicit
+owner-configured `project_sources` anchor. Missing, unknown or cyclic lineage is not
+project evidence. For an existing project-specific Claude Code transcript directory,
+an owner can configure only that directory as an additional anchor:
+
+```toml
+[[egress.rules]]
+source = "/Users/owner/Documents/claude-notes/*.md"
+project = "/Users/owner/Documents/approved-project"
+project_sources = ["/Users/owner/.claude/projects/-Users-owner-Documents-approved-project/*"]
+audiences = ["local", "host", "model", "staging"]
+```
+
+This does not infer a project from a note's filename or prose, adopt legacy notes
+without ancestry, or grant the ancestors themselves. Each origin still needs its
+own audience grant, and private controls and `share: false` continue to restrict use.
+
+Media-heavy native origins above 256 MiB are inspected record by record, retaining
+only restrictive controls and lineage for policy evaluation. Original files remain
+authoritative and unchanged. Each record is limited to 64 MiB and the complete source
+to 8 GiB; malformed records, private metadata and unsupported controls fail closed.
 New ZIP sweeps retain the original file and archive a copy only when new conversations are
 imported; deleting an origin pauses external use of its derivatives. Legacy imports with an
 unknown origin require reimport or owner reconciliation rather than an inferred grant.

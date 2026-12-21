@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-ASSISTANTS = ("claude-code", "codex", "cursor", "claude-app", "chatgpt", "opencode")
+ASSISTANTS = ("claude-code", "codex", "cursor", "claude-app", "chatgpt", "antigravity", "opencode")
 
 # Importer source name (importers.write_session) -> assistant.
 _IMPORTER_SOURCES = {
@@ -29,6 +29,7 @@ _IMPORTER_SOURCES = {
     "chatgpt": "chatgpt",
     "codex": "codex",
     "claude-code": "claude-code",
+    "antigravity": "antigravity",
     "opencode": "opencode",
 }
 
@@ -49,6 +50,8 @@ def assistant_for(transcript_path: str = "", source: Optional[str] = None) -> st
     path = (transcript_path or "").replace("\\", "/")
     if "/.codex/" in path:
         return "codex"
+    if "/.gemini/antigravity/" in path:
+        return "antigravity"
     marker = "/claude-note/transcripts/"
     if marker in path:
         sub = path.split(marker, 1)[1].split("/", 1)[0]

@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, provenance
+from . import __version__, provenance, capture_sweep_status
 
 HOME = Path.home()
 LOGS = HOME / "Library/Logs/claude-note"
@@ -57,6 +57,39 @@ def _heartbeat(path: Path, stale_after: float) -> dict:
         counts = {}
     return {"last_ok": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(mtime)),
             "age_seconds": int(age), "stale": age > stale_after, "counts": counts}
+
+
+def _push_health() -> dict:
+    """Last attempt and last clean completion are separate offline evidence."""
+    from .state_io import read_json
+    clean = _heartbeat(LOGS / "push.ok", PUSH_STALE_HOURS * 3600)
+    out = {"agent_installed": (LAUNCH_AGENTS / f"{PUSH_LABEL}.plist").exists(),
+           "loaded": _launchd_loaded(PUSH_LABEL), **clean,
+           "clean_counts": clean["counts"], "last_attempt": None,
+           "attempt_age_seconds": None, "attempt_status": None, "problems": []}
+    try:
+        attempt_path = LOGS / "push.json"
+        attempt = read_json(attempt_path)
+        if (not isinstance(attempt, dict) or not isinstance(attempt.get("counts"), dict)
+                or attempt.get("status") not in {"running", "clean", "blocked"}):
+            raise ValueError("invalid push attempt")
+        mtime = attempt_path.stat().st_mtime
+        age = max(0, int(time.time() - mtime))
+        out.update({"last_attempt": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(mtime)),
+                    "attempt_age_seconds": age, "attempt_status": attempt.get("status"),
+                    "counts": attempt["counts"]})
+        problems = attempt["counts"].get("problems", [])
+        if isinstance(problems, list):
+            out["problems"] = [p for p in problems if isinstance(p, str)]
+        if attempt.get("status") == "running" and age > 45 * 60:
+            out["problems"].append("latest push attempt did not complete; see the push log")
+        elif attempt.get("status") == "blocked" and not out["problems"]:
+            out["problems"].append("latest push attempt is blocked; see the push log")
+    except FileNotFoundError:
+        pass  # Older installations have only a clean heartbeat.
+    except (OSError, ValueError, TypeError):
+        out["problems"] = ["cannot inspect latest push attempt; see the push log"]
+    return out
 
 
 def _hooks_installed(path: Path) -> bool:
@@ -252,18 +285,23 @@ def report() -> dict:
         installed_from = None
 
     worker_plist = LAUNCH_AGENTS / f"{WORKER_LABEL}.plist"
-    push_plist = LAUNCH_AGENTS / f"{PUSH_LABEL}.plist"
-    push = {"agent_installed": push_plist.exists(), "loaded": _launchd_loaded(PUSH_LABEL),
-            **_heartbeat(LOGS / "push.ok", PUSH_STALE_HOURS * 3600)}
+    push = _push_health()
     sweep = _heartbeat(LOGS / "import-sweep.ok", IMPORT_STALE_SECONDS)
     sweep_counts = sweep.pop("counts")
+    sweep["last_completed_at"] = None
+    sweep["completion_age_seconds"] = None
     try:
         attempt = json.loads((LOGS / "import-sweep.json").read_text())
         if isinstance(attempt, dict) and isinstance(attempt.get("counts"), dict):
             sweep_counts = attempt["counts"]
+            completed = (LOGS / "import-sweep.json").stat().st_mtime
+            sweep["last_completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(completed))
+            sweep["completion_age_seconds"] = int(max(0, time.time() - completed))
     except (OSError, ValueError):
         pass
     sweep["problems"] = list(sweep_counts.get("problems", [])) if isinstance(sweep_counts, dict) else []
+    sweep["supervisor"] = capture_sweep_status.snapshot(LOGS / "import-supervisor.json",
+                                                        stale_after=IMPORT_STALE_SECONDS)
     queue_dir = vault / ".claude-note/queue" if vault else None
 
     out = {
@@ -275,13 +313,18 @@ def report() -> dict:
         "author": provenance.author_email(),
         "synth_mode": (os.environ.get("CLAUDE_NOTE_MODE", (cfg.get("synthesis") or {}).get("mode", "route"))
                        if vault_root else None),
+        "synth_backend": (os.environ.get("CLAUDE_NOTE_BACKEND", (cfg.get("synthesis") or {}).get("backend", "auto"))
+                          if vault_root else None),
         "installed_from": installed_from,
-        "binaries": {name: _which(name) for name in ("claude-note", "uv", "claude", "qmd", "foresyn")},
+        "binaries": {name: _which(name) for name in ("claude-note", "uv", "claude", "codex", "gemini", "qmd", "foresyn")},
         "worker": {"agent_installed": worker_plist.exists(), "loaded": _launchd_loaded(WORKER_LABEL)},
         "push": push,
         "import_sweep": sweep,
         "hooks": {"claude_code": _hooks_installed(HOME / ".claude/settings.json"),
-                  "codex": _hooks_installed(HOME / ".codex/hooks.json")},
+                  "codex": _hooks_installed(HOME / ".codex/hooks.json"),
+                  "antigravity": _hooks_installed(HOME / ".gemini/config/plugins/claude-note/hooks.json"),
+                  "opencode": (Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config")))
+                               / "opencode/plugins/claude-note.js").is_file()},
         "queue_files": len(list(queue_dir.glob("*.jsonl"))) if queue_dir and queue_dir.is_dir() else 0,
         "notes": _notes(vault) if vault and vault.is_dir() else None,
         "synthesis": _synthesis(vault) if vault and vault.is_dir() else None,
@@ -309,15 +352,31 @@ def report() -> dict:
             pass  # installed but has not reached 03:00 yet: not a problem
         elif push["stale"]:
             problems.append(f"last clean push {push['age_seconds'] // 3600} h ago; see {LOGS}/push.log")
+    problems.extend(f"push: {p}" for p in push["problems"])
     if not any(out["hooks"].values()) and (sweep["last_ok"] is None or sweep["stale"]):
         problems.append("capture not configured: install assistant hooks or run a clean import sweep")
-    if not out["binaries"]["claude"] and out["synth_mode"] not in (None, "log"):
-        problems.append("claude CLI not found: sessions are logged but not synthesized")
-    if out["binaries"]["claude"] and out["synth_mode"] == "log":
+    has_synth_backend = bool(
+        out["binaries"]["claude"]
+        or out["binaries"]["codex"]
+        or out["binaries"]["gemini"]
+        or os.environ.get("GEMINI_API_KEY")
+    )
+    if not has_synth_backend and out["synth_mode"] not in (None, "log"):
+        problems.append("no synthesis backend found (install claude, codex, or set GEMINI_API_KEY): "
+                        "sessions are logged but not synthesized")
+    if has_synth_backend and out["synth_mode"] == "log":
         mode_source = "CLAUDE_NOTE_MODE" if "CLAUDE_NOTE_MODE" in os.environ else str(config_path)
         problems.append(f"synthesis is off (mode = \"log\" from {mode_source}): sessions are logged "
                         "but never become notes; set mode = \"route\"")
     model_granted = out["model_egress"]["default_authorized"] or out["model_egress"]["has_source_grant"]
+    from .synthesis_schedule import remaining
+    resume_after = os.environ.get("CLAUDE_NOTE_RESUME_AFTER", (cfg.get("synthesis") or {}).get("resume_after", ""))
+    out["synthesis_resume_after"] = str(resume_after) if resume_after is not None else ""
+    try:
+        if remaining(resume_after):
+            problems.append(f"external synthesis deferred until {resume_after}: provider cooldown configured")
+    except ValueError as error:
+        problems.append(str(error))
     if out["synth_mode"] not in (None, "log") and not model_granted:
         problems.append("external synthesis paused: configure model source audiences in [egress]; "
                         "local capture and recall remain available")
@@ -332,6 +391,7 @@ def report() -> dict:
         else:
             problems.append(f"last clean import sweep {sweep['age_seconds'] // 60} min ago; see the worker log")
     problems.extend(f"import: {p}" for p in sweep["problems"])
+    problems.extend("import supervisor: " + p for p in sweep["supervisor"]["problems"])
     out["problems"] = problems
     out["ok"] = not problems
     fresh = out["freshness"] or {}

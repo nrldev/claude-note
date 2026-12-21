@@ -7,14 +7,19 @@ Parses Claude Code transcript JSONL and extracts content for synthesis.
 import json
 import hashlib
 import io
+import os
 import re
 import stat
+import tempfile
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
 MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
+MAX_NATIVE_RECORD_BYTES = 64 * 1024 * 1024
+MAX_NATIVE_SOURCE_BYTES = 8 * 1024 * 1024 * 1024
 TRANSCRIPT_LIMIT_ERROR = "Transcript exceeds 256 MB; preserve the original for explicit lossless recovery"
 METADATA_LIMIT_ERROR = "Transcript metadata exceeds 1 MB"
 
@@ -26,6 +31,125 @@ def check_transcript_size(path):
         raise ValueError("Transcript source must be a regular file")
     if info.st_size > MAX_TRANSCRIPT_BYTES:
         raise ValueError(TRANSCRIPT_LIMIT_ERROR)
+
+
+_NATIVE_IDENTITY_FIELDS = {
+    "type", "uuid", "timestamp", "parentUuid", "sessionId", "cwd", "entrypoint",
+    "source", "source_id", "source_revision", "ingested_at", "derivation_sources",
+    "step_index", "created_at", "status",
+}
+_CLAUDE_CONTENT_FIELDS = {"message", "result", "content", "tool_use_id", "is_error", "exit_code"}
+_ANTIGRAVITY_CONTENT_FIELDS = {"content", "thinking", "tool_calls", "error"}
+
+
+def _native_record(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError("Transcript contains malformed or incomplete JSONL records")
+        record[key] = value
+    return record
+
+
+def _project_native_media(value):
+    """Replace recognized binary media only; ordinary authored text stays exact."""
+    if isinstance(value, list):
+        return [_project_native_media(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    projected = {}
+    for key, item in value.items():
+        binary = (isinstance(item, str) and (
+            (key == "data" and value.get("type") == "base64"
+                and isinstance(value.get("media_type"), str)
+                and value["media_type"].startswith(("image/", "audio/", "video/", "application/pdf")))
+            or (key == "image_url" and item.startswith("data:image/"))
+            or (key == "url" and value.get("type") in {"image", "input_image", "output_image"}
+                and item.startswith("data:image/"))))
+        if binary:
+            digest = hashlib.sha256(item.encode("utf-8")).hexdigest()
+            projected[key] = f"[binary media preserved in original record; sha256:{digest}; characters:{len(item)}]"
+        else:
+            projected[key] = _project_native_media(item)
+    return projected
+
+
+def capture_native_transcript(path):
+    """Return a bounded text projection for an oversized native JSONL source.
+
+    Small sources retain their byte-for-byte capture path (return None). Large
+    sources keep all fields used by the reader, but binary media and duplicate
+    host bookkeeping remain in the unmodified original. Each projected record
+    is bound to its original line and digest; the manifest binds the full source.
+    No malformed, incomplete, changing, or still-oversized projection is accepted.
+    """
+    path = Path(path)
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("Transcript source must be a regular file")
+    if before.st_size <= MAX_TRANSCRIPT_BYTES:
+        return None
+    if before.st_size > MAX_NATIVE_SOURCE_BYTES:
+        raise ValueError(TRANSCRIPT_LIMIT_ERROR)
+    source_hash, source_bytes, records, projected_bytes = hashlib.sha256(), 0, 0, 0
+    codex = None
+    with path.open("rb") as source, tempfile.TemporaryFile() as projected:
+        opened = source.fileno()
+        opened_info = os.fstat(opened)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                opened_info.st_dev, opened_info.st_ino, opened_info.st_size, opened_info.st_mtime_ns, opened_info.st_ctime_ns):
+            raise ValueError("Native source changed during capture")
+        while True:
+            line = source.readline(MAX_NATIVE_RECORD_BYTES + 1)
+            if not line:
+                break
+            source_bytes += len(line)
+            if len(line) > MAX_NATIVE_RECORD_BYTES or source_bytes > MAX_NATIVE_SOURCE_BYTES:
+                raise ValueError(TRANSCRIPT_LIMIT_ERROR)
+            if not line.endswith(b"\n"):
+                raise ValueError("Transcript contains malformed or incomplete JSONL records")
+            source_hash.update(line)
+            records += 1
+            try:
+                row = json.loads(line.decode("utf-8", errors="strict"), object_pairs_hook=_native_record)
+            except (ValueError, UnicodeError, RecursionError) as error:
+                raise ValueError("Transcript contains malformed or incomplete JSONL records") from error
+            if not isinstance(row, dict):
+                raise ValueError("Transcript contains malformed or incomplete JSONL records")
+            if codex is None:
+                codex = isinstance(row.get("payload"), dict)
+            kept = {key: item for key, item in row.items() if key in _NATIVE_IDENTITY_FIELDS}
+            if codex:
+                payload = row.get("payload")
+                if row.get("type") in {"session_meta", "response_item"}:
+                    kept["payload"] = payload
+                elif isinstance(payload, dict):
+                    kept["payload"] = {"type": payload.get("type", "")}
+            elif row.get("type") in {"user", "assistant", "progress", "tool_result"}:
+                kept.update({key: item for key, item in row.items() if key in _CLAUDE_CONTENT_FIELDS})
+            elif row.get("type") in {"USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"}:
+                kept.update({key: item for key, item in row.items() if key in _ANTIGRAVITY_CONTENT_FIELDS})
+            kept = _project_native_media(kept)
+            kept["_native_origin"] = {"line": records, "payload_digest": hashlib.sha256(line.rstrip(b"\r\n")).hexdigest()}
+            encoded = json.dumps(kept, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            projected_bytes += len(encoded)
+            if projected_bytes > MAX_TRANSCRIPT_BYTES:
+                raise ValueError(TRANSCRIPT_LIMIT_ERROR)
+            projected.write(encoded)
+        after = os.fstat(opened)
+        current = path.stat()
+        identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if identity(before) != identity(after) or identity(before) != identity(current) or source_bytes != before.st_size:
+            raise ValueError("Native source changed during capture")
+        manifest = {"version": 1, "source": str(path.absolute()), "revision": source_hash.hexdigest(),
+                    "bytes": source_bytes, "records": records, "representation": "native-text-projection"}
+        projected.seek(0)
+        first = json.loads(projected.readline())
+        first["_native_projection"] = manifest
+        raw = json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n" + projected.read()
+        if len(raw) > MAX_TRANSCRIPT_BYTES:
+            raise ValueError(TRANSCRIPT_LIMIT_ERROR)
+        return raw
 
 
 def metadata_lines(path, *, max_lines=1, raw=None):
@@ -73,6 +197,7 @@ class SourceEvent:
     origin_revision: str = ""
     ingested_at: str = ""
     origin_line: int = 0
+    origin_payload_digest: str = ""
 
     @property
     def anchor(self) -> str:
@@ -352,10 +477,149 @@ def _read_codex_transcript(transcript_path: Path, raw=None) -> TranscriptContent
     return content
 
 
+def _antigravity_session_id(transcript_path: Path) -> str:
+    parts = transcript_path.parts
+    for i, part in enumerate(parts):
+        if part == ".system_generated" and i >= 1 and parts[i - 1]:
+            return parts[i - 1]
+    return transcript_path.stem
+
+
+def _is_antigravity_transcript(transcript_path: Path, raw=None) -> bool:
+    """Antigravity transcripts store step records with `step_index`, `source`, and uppercase `type`."""
+    with _stream(transcript_path, raw) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            return (
+                isinstance(entry.get("step_index"), int)
+                and entry.get("source") in {"USER_EXPLICIT", "MODEL", "SYSTEM"}
+                and entry.get("type") in {"USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"}
+            )
+    return False
+
+
+def antigravity_session_meta(transcript_path, raw=None, *, strict=False) -> dict:
+    """First-record metadata of an Antigravity `transcript.jsonl`."""
+    from .antigravity import AUTOMATED_PROMPT_PREFIXES, clean_user_prompt
+
+    path = Path(transcript_path)
+    try:
+        entry = json.loads(next(metadata_lines(path, raw=raw), b""))
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+    if not isinstance(entry, dict) or not isinstance(entry.get("step_index"), int):
+        if strict:
+            raise ValueError("Antigravity session metadata is missing or malformed")
+        return {}
+    session_id = _antigravity_session_id(path)
+    source = entry.get("source")
+    first_prompt = clean_user_prompt(str(entry.get("content") or "")) if entry.get("type") == "USER_INPUT" else ""
+    background = source == "SYSTEM" or (bool(first_prompt) and first_prompt.startswith(AUTOMATED_PROMPT_PREFIXES))
+    return {"id": session_id, "cwd": "", "background": background}
+
+
+def _read_antigravity_transcript(transcript_path: Path, raw=None) -> TranscriptContent:
+    """Parse a Google Antigravity transcript (`brain/<id>/.system_generated/logs/transcript.jsonl`)."""
+    from .antigravity import (
+        IGNORED_CAPTURE_TOOLS,
+        clean_user_prompt,
+        map_tool_call,
+        parse_command_step_output,
+    )
+
+    content = TranscriptContent(session_id=_antigravity_session_id(transcript_path))
+    files_seen: set[str] = set()
+    calls: dict[str, ToolUse] = {}
+    pending_calls: list[tuple[str, str]] = []
+
+    with _stream(transcript_path, raw) as f:
+        for line_no, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+
+            step_idx = entry.get("step_index", line_no)
+            kind = entry.get("type")
+            source = entry.get("source")
+
+            if kind == "USER_INPUT" and source == "USER_EXPLICIT":
+                pending_calls.clear()
+                prompt = clean_user_prompt(str(entry.get("content") or ""))
+                if prompt:
+                    content.user_prompts.append(prompt)
+            elif kind == "PLANNER_RESPONSE":
+                pending_calls.clear()
+                thinking = str(entry.get("thinking") or "").strip()
+                if thinking:
+                    content.thinking_snippets.append(thinking[:500])
+                reply = str(entry.get("content") or "").strip()
+                if reply:
+                    content.assistant_texts.append(reply)
+                for j, tc in enumerate(entry.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    raw_name = str(tc.get("name") or "unknown")
+                    mapped_name, mapped_input = map_tool_call(raw_name, tc.get("args"))
+                    call_id = f"agy_call_{step_idx}_{j}"
+                    tool_use = ToolUse(name=mapped_name, input=mapped_input, call_id=call_id)
+                    content.tool_uses.append(tool_use)
+                    calls[call_id] = tool_use
+                    pending_calls.append((call_id, raw_name))
+                    for fpath in _extract_file_paths(mapped_name, mapped_input):
+                        if fpath and fpath not in files_seen:
+                            content.files_touched.append(fpath)
+                            files_seen.add(fpath)
+            elif kind == "GENERIC" and pending_calls:
+                status = str(entry.get("status") or "")
+                if status == "RUNNING":
+                    continue
+                call_id, raw_name = pending_calls.pop(0)
+                err_str = str(entry.get("error") or "")
+                exit_code, cleaned_out = parse_command_step_output(str(entry.get("content") or ""))
+                is_err = status == "ERROR" or bool(err_str) or (
+                    exit_code is not None and exit_code != 0
+                )
+                out_text = err_str if (err_str and not cleaned_out) else cleaned_out
+                if raw_name in IGNORED_CAPTURE_TOOLS and not is_err:
+                    tool = calls.pop(call_id, None)
+                    if tool in content.tool_uses:
+                        content.tool_uses.remove(tool)
+                    continue
+                _apply_tool_result(
+                    content,
+                    calls,
+                    call_id,
+                    {
+                        "content": out_text,
+                        "exit_code": exit_code if exit_code is not None else (1 if is_err else 0),
+                    },
+                    is_err,
+                )
+
+    return content
+
+
 def read_transcript(transcript_path: Union[str, Path], *, captured_bytes=None) -> TranscriptContent:
     """
-    Read and parse a transcript JSONL file: Claude Code's format, or a Codex
-    rollout (Codex CLI and the ChatGPT desktop app).
+    Read and parse a transcript JSONL file: Claude Code's format, a Codex
+    rollout (Codex CLI and the ChatGPT desktop app), or a Google Antigravity
+    transcript (`transcript.jsonl`).
 
     Args:
         transcript_path: Path to the transcript JSONL file
@@ -382,6 +646,9 @@ def read_transcript(transcript_path: Union[str, Path], *, captured_bytes=None) -
     trailing_bytes = len(captured) - complete
     if _is_codex_transcript(transcript_path, raw):
         content = _read_codex_transcript(transcript_path, raw)
+        return _attach_sources(content, transcript_path, raw, trailing_bytes)
+    if _is_antigravity_transcript(transcript_path, raw):
+        content = _read_antigravity_transcript(transcript_path, raw)
         return _attach_sources(content, transcript_path, raw, trailing_bytes)
 
     # Extract session_id from path (last component before .jsonl)
@@ -503,6 +770,7 @@ def _attach_sources(content: TranscriptContent, path: Path, raw=None, trailing_b
     content.source_revision = hashlib.sha256(raw).hexdigest()
     content.source_path = str(path.absolute())
     malformed = nul_padded = 0
+    projection = {}
     calls = {tool.call_id: tool for tool in content.tool_uses if tool.call_id}
     for number, line in enumerate(raw.splitlines(), 1):
         if line.startswith(b"\0"):
@@ -518,6 +786,13 @@ def _attach_sources(content: TranscriptContent, path: Path, raw=None, trailing_b
         if not isinstance(record, dict):
             malformed += 1
             continue
+        if number == 1 and isinstance(record.get("_native_projection"), dict):
+            candidate = record["_native_projection"]
+            if (candidate.get("version") == 1 and candidate.get("source") == content.source_path
+                    and isinstance(candidate.get("revision"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", candidate["revision"])
+                    and candidate.get("representation") == "native-text-projection"):
+                projection = candidate
         origins = record.get('derivation_sources')
         if isinstance(origins, list) and all(isinstance(item, str) for item in origins):
             content.context_sources.extend(item for item in origins if item not in content.context_sources)
@@ -530,12 +805,18 @@ def _attach_sources(content: TranscriptContent, path: Path, raw=None, trailing_b
         event_id = str(payload.get("id") or record.get("uuid") or message.get("id")
                        or hashlib.sha256(content.source_path.encode() + str(number).encode() + line).hexdigest()[:24])
         event = SourceEvent(event_id, content.source_path, content.source_revision, number,
-                            str(record.get("timestamp") or payload.get("timestamp") or ""),
+                            str(record.get("timestamp") or payload.get("timestamp") or record.get("created_at") or ""),
                             str(record.get("parentUuid") or payload.get("parent_id") or ""),
                             str(payload.get("type") or record.get("type") or "unknown"),
                             hashlib.sha256(line).hexdigest(),
                             str(record.get("source", "")) + (":" + str(record["source_id"]) if record.get("source_id") else ""),
                             str(record.get("source_revision", "")), str(record.get("ingested_at", "")))
+        origin = record.get("_native_origin")
+        if (projection and isinstance(origin, dict) and type(origin.get("line")) is int and origin["line"] > 0
+                and isinstance(origin.get("payload_digest"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", origin["payload_digest"])):
+            event.origin_source, event.origin_revision = projection["source"], projection["revision"]
+            event.origin_line, event.origin_payload_digest = origin["line"], origin["payload_digest"]
         content.source_events.append(event)
         call_id = payload.get("call_id") or payload.get("tool_use_id")
         if call_id in calls:
@@ -551,6 +832,9 @@ def _attach_sources(content: TranscriptContent, path: Path, raw=None, trailing_b
     content.coverage["incomplete_trailing_bytes"] = trailing_bytes
     if nul_padded:
         content.coverage["nul_padded_records"] = nul_padded
+    if projection:
+        content.coverage["native_projection"] = projection
+        content.coverage["payloads"] = "native-text-projection; binary and host bookkeeping in original source"
     return content
 
 
@@ -584,6 +868,8 @@ def read_transcript_from_state(state, *, full=False) -> TranscriptContent:
         from . import import_publication
         publication, raw = import_publication.read_binding(state)
         content = read_transcript(state.transcript_path, captured_bytes=raw)
+        content._captured_source = publication["snapshot_path"]
+        content._captured_revision = publication["captured_revision"]
         content.context_sources.append(publication["snapshot_path"])
         content.coverage["import_publication"] = publication["publication_id"]
         content.coverage["import_logical_revision"] = publication["logical_revision"]
@@ -632,21 +918,71 @@ def read_transcript_from_state(state, *, full=False) -> TranscriptContent:
 
 def _snapshot(content, raw, start=0):
     """Keep immutable appended evidence without copying every earlier turn."""
-    from . import config
-    from .state_io import create_bytes
+    from . import config, import_publication
     digest = hashlib.sha256(raw).hexdigest()
-    snapshot = config.STATE_DIR / "sources" / (digest + ".jsonl")
-    create_bytes(snapshot, raw)
+    segments = None
+    captured = getattr(content, "_captured_source", "")
+    if (captured and Path(captured).suffix == ".jsonl"
+            and digest == getattr(content, "_captured_revision", "")):
+        # Historical v1 evidence already has real full-file anchors. Reading
+        # it is not permission to allocate or migrate another representation.
+        snapshot = Path(captured)
+    elif content.coverage.get("snapshot_bytes", len(raw)) >= import_publication.CHUNKED_SNAPSHOT_BYTES:
+        from . import egress, source_store
+        scope = import_publication.source_scope(content.source_path)
+        snapshot = source_store.publish(raw, scope=scope)
+        segments = source_store.segments(snapshot, digest, scope=scope)
+        parent = captured
+        if parent:
+            # Reuse the import's frozen controls without reopening its mutable
+            # original. Local evidence remains readable if that original is
+            # later deleted; external delivery still checks its live lineage.
+            protected_source = Path(parent)
+            protected_revision = content._captured_revision
+            if snapshot != protected_source:
+                egress.record_derivation(snapshot, "---\nderivation_sources: " +
+                    json.dumps([parent]) + "\n---\n", vault_root=config.STATE_DIR, budgeted=True)
+        else:
+            protected_source, protected_revision = snapshot, digest
+            egress.capture_restrictions(snapshot,
+                origins=list(dict.fromkeys([content.source_path, *content.context_sources])),
+                captured_text=raw.decode("utf-8"), vault_root=config.STATE_DIR, budgeted=True)
+        if not parent or snapshot != protected_source:
+            try:
+                egress.inherit_capture_restrictions(protected_source,
+                    source_revision=protected_revision,
+                    targets=list(dict.fromkeys((Path(part["path"]), part["revision"]) for part in segments)),
+                    vault_root=config.STATE_DIR)
+            except egress.UnresolvedSourceControls:
+                pass  # Frozen unknown controls deny delivery, not local capture.
+        if str(snapshot) not in content.context_sources:
+            content.context_sources.append(str(snapshot))
+        starts = [part["start_line"] for part in segments]
+    else:
+        snapshot = config.STATE_DIR / "sources" / (digest + ".jsonl")
+        import_publication.store_small_snapshot(snapshot, raw)
     content.snapshot_path = str(snapshot.resolve())
+
+    def locate(line):
+        relative = line - start
+        if segments is None:
+            return content.snapshot_path, digest, relative
+        index = bisect_right(starts, relative) - 1
+        if index < 0 or relative >= starts[index] + segments[index]["lines"]:
+            raise ValueError("Evidence line is outside its captured chunks")
+        part = segments[index]
+        return str(part["path"]), part["revision"], relative - part["start_line"] + 1
+
     for event in content.source_events:
         event.origin_source = event.origin_source or content.source_path
         event.origin_revision = event.origin_revision or content.source_revision
-        event.origin_line = event.line
-        event.source, event.revision, event.line = content.snapshot_path, digest, event.line - start
+        event.origin_line = event.origin_line or event.line
+        event.source, event.revision, event.line = locate(event.line)
     for tool in content.tool_uses:
         if tool.source_span:
-            line = int(tool.source_span.rsplit("#L", 1)[1].split("@", 1)[0]) - start
-            tool.source_span = f"{content.snapshot_path}#L{line}@{digest}"
+            line = int(tool.source_span.rsplit("#L", 1)[1].split("@", 1)[0])
+            path, revision, local_line = locate(line)
+            tool.source_span = f"{path}#L{local_line}@{revision}"
     content.coverage["evidence_snapshot_revision"] = digest
     content.coverage["evidence_snapshot_bytes"] = len(raw)
     return content

@@ -219,10 +219,19 @@ INBOX_PATH = VAULT_ROOT / _get_config_value("inbox_file", default="claude-note-i
 INDEX_PATH = STATE_DIR / "vault_index.json"
 INDEX_REFRESH_INTERVAL = int(_get_config_value("index_refresh_interval", default=300))
 
+# Synthesis backend:
+#   "auto"        - Auto-detect installed CLI/API (claude -> codex -> gemini/antigravity)
+#   "claude"      - Claude Code CLI (`claude -p`)
+#   "codex"       - OpenAI Codex CLI (`codex exec`)
+#   "gemini"      - Gemini / Antigravity (`GEMINI_API_KEY` REST API or `gemini` CLI)
+#   "antigravity" - Alias for "gemini"
+SYNTH_BACKEND = _get_config_value("backend", section="synthesis", default="auto")
+
 # Synthesis model
 SYNTH_MODEL = _get_config_value("model", section="synthesis", default="claude-sonnet-4-5-20250929")
 SYNTH_MAX_TOKENS = int(_get_config_value("max_tokens", section="synthesis", default=4096))
 SYNTH_TIMEOUT = int(_get_config_value("timeout", section="synthesis", default=300))  # 120 s timed out 1 in 4 sessions (2026-10-05)
+SYNTH_RESUME_AFTER = _get_config_value("resume_after", section="synthesis", default="")
 
 # =============================================================================
 # Cleanup Configuration
@@ -255,6 +264,13 @@ QMD_INGEST_DEDUP_THRESHOLD = float(_get_config_value("ingest_dedup_threshold", s
 INGEST_MERGE_ENABLED = _as_bool(_get_config_value("ingest_merge_enabled", default=True))
 INGEST_MAX_SOURCES_PER_CONCEPT = int(_get_config_value("max_sources_per_concept", default=5))
 
+# =============================================================================
+# Dreaming Configuration
+# =============================================================================
+
+DREAM_ENABLED = _as_bool(_get_config_value("enabled", section="dream", default=False))
+DREAM_USE_LLM = _as_bool(_get_config_value("llm", section="dream", default=False))
+
 
 # =============================================================================
 # Helper Functions
@@ -273,6 +289,7 @@ def get_config_summary() -> dict:
         "vault_root": str(VAULT_ROOT),
         "config_file": str(_get_config_path()),
         "synth_mode": SYNTH_MODE,
+        "synth_backend": SYNTH_BACKEND,
         "synth_model": SYNTH_MODEL,
         "open_questions_file": str(OPEN_QUESTIONS_FILE),
         "qmd_enabled": QMD_SYNTH_ENABLED,

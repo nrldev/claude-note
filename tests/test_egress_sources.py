@@ -91,15 +91,6 @@ class EgressSourceFormats(unittest.TestCase):
         with self.assertRaises(egress.EgressDenied):
             self.prepare(source)
 
-    def test_native_jsonl_skips_nul_padded_lines_like_the_reader(self):
-        source = self.root / 'crashed-session.jsonl'
-        source.write_bytes(json.dumps({'type': 'user'}).encode() + b'\n' + b'\0' * 64
-                           + json.dumps({'type': 'queue-operation'}).encode() + b'\n')
-        self.assertEqual(self.prepare(source), 'Public converted source view')
-        source.write_bytes(json.dumps({'type': 'user'}).encode() + b'\n{"type": "u\0"}\n')
-        with self.assertRaises(egress.EgressDenied):
-            self.prepare(source)
-
     def test_source_size_limits_apply_before_reading_sparse_inputs(self):
         for name, size in (('note.md', 8 * 1024 * 1024 + 1),
                            ('native.jsonl', 256 * 1024 * 1024 + 1),
@@ -123,6 +114,18 @@ class EgressSourceFormats(unittest.TestCase):
             with self.subTest(name=source.name), self.assertRaises(egress.EgressDenied):
                 self.prepare(source)
 
+    def test_allow_missing_excuses_only_listed_granted_scratch_paths(self):
+        scratch = self.root / 'scratch'
+        scratch.mkdir()
+        gone = scratch / 'task.output'
+        excused = {'default': ['model'], 'allow_missing': [str(scratch) + '/*']}
+        self.assertEqual(self.prepare(gone, rules=excused), 'Public converted source view')
+        with self.assertRaises(egress.EgressDenied):
+            self.prepare(self.root / 'absent.md', rules=excused)
+        ungranted = {'default': ['host'], 'allow_missing': [str(scratch) + '/*']}
+        with self.assertRaises(egress.EgressDenied):
+            self.prepare(gone, rules=ungranted)
+
     def test_opaque_binaries_opt_in_excuses_only_unsupported_binary_formats(self):
         opaque = {'default': ['model'], 'opaque_binaries': True}
         image = self.root / 'frame.png'
@@ -143,17 +146,17 @@ class EgressSourceFormats(unittest.TestCase):
             with self.subTest(name=source.name), self.assertRaises(egress.EgressDenied):
                 self.prepare(source, rules=opaque)
 
-    def test_allow_missing_excuses_only_listed_granted_scratch_paths(self):
-        scratch = self.root / 'scratch'
-        scratch.mkdir()
-        gone = scratch / 'task.output'
-        excused = {'default': ['model'], 'allow_missing': [str(scratch) + '/*']}
-        self.assertEqual(self.prepare(gone, rules=excused), 'Public converted source view')
+    def test_native_jsonl_skips_nul_padded_lines_when_opted_in(self):
+        source = self.root / 'crashed-session.jsonl'
+        source.write_bytes(json.dumps({'type': 'user'}).encode() + b'\n' + b'\0' * 64
+                           + json.dumps({'type': 'queue-operation'}).encode() + b'\n')
         with self.assertRaises(egress.EgressDenied):
-            self.prepare(self.root / 'absent.md', rules=excused)
-        ungranted = {'default': ['host'], 'allow_missing': [str(scratch) + '/*']}
+            self.prepare(source)
+        opted_in = {'default': ['model'], 'allow_nul_padding': True}
+        self.assertEqual(self.prepare(source, rules=opted_in), 'Public converted source view')
+        source.write_bytes(json.dumps({'type': 'user'}).encode() + b'\n{"type": "u\0"}\n')
         with self.assertRaises(egress.EgressDenied):
-            self.prepare(gone, rules=ungranted)
+            self.prepare(source, rules=opted_in)
 
     def test_parent_alias_requires_supplied_and_canonical_policy(self):
         actual = self.root / 'actual'

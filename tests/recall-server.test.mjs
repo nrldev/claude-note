@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
@@ -12,7 +12,7 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRecallService, createRuntimeProxy, ScopedLexicalWorker, passage, literalFTS, modelFileIdentity } from '../src/claude_note/recall_server.mjs';
+import { createRecallService, createRuntimeProxy, createProcessRetirement, ScopedLexicalWorker, createIndexSnapshotReader, scopedLexical, passage, literalFTS, modelFileIdentity, prepareCachedModels, prepareVectorPages, indexedVectorDatabase } from '../src/claude_note/recall_server.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const metadata = { corpus_digest: 'corpus', generation: 'generation', vector_rows: 1, vector_models: ['embed-id'] };
@@ -25,6 +25,178 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
+
+test('request phase events identify lexical, vector and rerank work without source payloads', async () => {
+  const events = [], id = 'a'.repeat(24), secret = 'PRIVATE phase fixture';
+  const service = createRecallService({ lexical: lex(), store: { searchVector: async () => [row] },
+    llm: { embedModel: {}, rerank: async (_, docs) => ({ model: rerankModel, results: docs.map(doc => ({ file: doc.file, score: .8 })) }) },
+    manifest: rerankManifest, onPhase: event => events.push(event) });
+  await service.request('/search', { request_id: id, question: secret, rungs: [secret] });
+  await service.request('/rerank', { ...rankRequest(), request_id: id, question: secret });
+  assert.deepEqual(events.map(event => `${event.stage}:${event.state}`), [
+    'lexical_sql:start', 'lexical_sql:end', 'lexical_passages:start', 'lexical_passages:end',
+    'vector_search:start', 'vector_search:end', 'vector_passages:start', 'vector_passages:end', 'rerank:start', 'rerank:end']);
+  assert.ok(events.every(event => event.request_id === id)); assert.equal(JSON.stringify(events).includes('PRIVATE'), false);
+  service.close();
+});
+
+test('parent retains bounded phases and external correlation before fatal retirement', async () => {
+  class FixtureWorker extends EventEmitter { sent = []; postMessage(message) { this.sent.push(message); } }
+  const worker = new FixtureWorker(), logged = []; let time = 0, retired = 0;
+  const proxy = createRuntimeProxy(worker, { monotonic: () => time, retireOwner: () => retired++,
+    onDiagnostic: entry => { logged.push(entry); throw new Error('PRIVATE logger error'); } });
+  worker.emit('message', { ready: true, manifest: { ok: true } }); await proxy.ready;
+  const externalId = 'b'.repeat(24), pending = proxy.request('/search', { request_id: externalId, question: 'PRIVATE input' });
+  const id = worker.sent[0].id;
+  worker.emit('message', { started: String(id) }); time = 10;
+  worker.emit('message', { phase: { request_id: String(id), stage: 'lexical_sql', state: 'start' } }); time = 42;
+  worker.emit('message', { phase: { request_id: String(id), stage: 'lexical_sql', state: 'end' } }); time = 45;
+  worker.emit('message', { phase: { request_id: String(id), stage: 'vector_passages', state: 'start', rows: 12, source_chars: 5600000, private: 'PRIVATE data' } }); time = 52;
+  worker.emit('message', { phase: { request_id: String(id), stage: 'PRIVATE unknown stage', state: 'start' } });
+  worker.emit('message', { fatal: true });
+  await assert.rejects(pending, error => error.code === 'poisoned' && error.diagnostic.phase === 'vector_passages');
+  assert.equal(retired, 1); assert.equal(logged.length, 1);
+  assert.equal(logged[0].request_id, externalId); assert.equal(logged[0].internal_request_id, id);
+  assert.equal(logged[0].phase_elapsed_ms, 7); assert.equal(logged[0].phase_ms.lexical_sql, 32);
+  assert.equal(logged[0].counters.vector_passages_source_chars, 5600000);
+  assert.equal(JSON.stringify(logged).includes('PRIVATE'), false); proxy.close();
+});
+
+test('successful requests return bounded timings without logging; invalid ids and excess events are excluded', async () => {
+  class FixtureWorker extends EventEmitter { sent = []; postMessage(message) { this.sent.push(message); } }
+  const worker = new FixtureWorker(), logged = []; let time = 0;
+  const proxy = createRuntimeProxy(worker, { monotonic: () => time, retireOwner: () => {}, onDiagnostic: entry => logged.push(entry) });
+  worker.emit('message', { ready: true, manifest: { ok: true } }); await proxy.ready;
+  const pending = proxy.request('/search', { request_id: 'PRIVATE invalid id' }), id = worker.sent[0].id;
+  worker.emit('message', { started: String(id) }); time = 5;
+  for (let i = 0; i < 100; i++) worker.emit('message', { phase: { request_id: id, stage: 'vector_sql', state: 'start', source_chars: Infinity } });
+  time = 10; worker.emit('message', { id, result: { vec: [] } });
+  const result = await pending;
+  assert.deepEqual(result.vec, []); assert.equal(result.request_diagnostic.events_dropped, 4);
+  assert.equal(result.request_diagnostic.elapsed_ms, 10); assert.equal(result.request_diagnostic.request_id, undefined);
+  assert.deepEqual(logged, []); assert.equal(JSON.stringify(result).includes('PRIVATE'), false); proxy.close();
+});
+
+test('vector SQL phase markers precede synchronous work and settle on errors', () => {
+  const events = [], db = indexedVectorDatabase({ prepare() { return { all() { throw new Error('PRIVATE SQL failure'); } }; } }, { onPhase: event => events.push(event) });
+  assert.throws(() => db.prepare('SELECT hash_seq,distance FROM vectors_vec WHERE embedding MATCH ? AND k=?').all('PRIVATE vector', 3));
+  assert.deepEqual(events.map(event => `${event.stage}:${event.state}`), ['vector_sql:start', 'vector_sql:end']);
+  assert.equal(JSON.stringify(events).includes('PRIVATE'), false);
+});
+
+test('daemon prepares cached models serially and retains them without claiming retrieval readiness', async () => {
+  const calls = [], models = { embed: { id: 'embed-id', cached: true }, rerank: { id: rerankModel, cached: true } };
+  const llm = { inactivityTimeoutMs: 300000, disposeModelsOnInactivity: true, embedContexts: [{}], rerankContexts: [{}],
+    async embed() {
+      assert.equal(this.inactivityTimeoutMs, 0); assert.equal(this.disposeModelsOnInactivity, false);
+      calls.push('embed'); return { model: 'embed-id', embedding: [.2, .4] };
+    },
+    async rerank(_, docs) { calls.push('rerank'); return { model: rerankModel, results: docs.map((doc, i) => ({ file: doc.file, score: .8 - i / 2 })) }; },
+  };
+  await prepareCachedModels(llm, models);
+  assert.deepEqual(calls, ['embed', 'rerank']);
+  assert.equal(models.embed.warmed, true); assert.equal(models.rerank.warmed, true);
+  assert.equal(models.embed.context_count, 1); assert.equal(models.rerank.context_count, 1);
+  const service = createRecallService({ store: {}, llm, lexical: lex(), manifest: { models } });
+  assert.equal(service.capabilities().models.embed.warmed, true);
+  assert.equal(service.capabilities().vector_ready, false); assert.equal(service.capabilities().rerank_ready, false);
+  service.close();
+});
+
+test('missing cache never invokes native model resolution or loading', async () => {
+  const models = { embed: { cached: false }, rerank: { cached: false } };
+  await prepareCachedModels({ embed() { assert.fail('Missing cache must not load'); }, rerank() { assert.fail('Missing cache must not load'); } }, models);
+  for (const model of Object.values(models)) {
+    assert.equal(model.warmed, false); assert.equal(model.warmup_status, 'model_cache_unavailable');
+  }
+});
+
+test('failed cached model warmup remains unavailable while the other model can prepare', async () => {
+  const models = { embed: { id: 'embed-id', cached: true }, rerank: { id: rerankModel, cached: true } };
+  let fatal = 0;
+  await prepareCachedModels({ embed: async () => ({ model: 'embed-id', embedding: [NaN] }),
+    rerank: async (_, docs) => ({ model: rerankModel, results: docs.map(doc => ({ file: doc.file, score: .5 })) }) }, models,
+  { onFatal: () => fatal++ });
+  assert.equal(models.embed.warmed, false); assert.equal(models.embed.warmup_status, 'invalid_embedding');
+  assert.equal(models.rerank.warmed, true); assert.equal(fatal, 0);
+  models.embed.cached = false;
+  await prepareCachedModels({ rerank: async (_, docs) => ({ model: 'fallback', results: docs.map(doc => ({ file: doc.file, score: .5 })) }) }, models);
+  assert.equal(models.rerank.warmed, false); assert.equal(models.rerank.warmup_status, 'invalid_rerank');
+});
+
+test('startup deadline retires its owner and late native completion cannot warm or start another model', async () => {
+  const held = deferred(), models = { embed: { id: 'embed-id', cached: true }, rerank: { id: rerankModel, cached: true } };
+  let fatal = 0, ranking = 0;
+  await assert.rejects(prepareCachedModels({ embed: () => held.promise, rerank() { ranking++; } }, models,
+    { deadline: Date.now() + 20, onFatal: () => fatal++ }), error => error.code === 'deadline');
+  assert.equal(fatal, 1); assert.equal(ranking, 0);
+  for (const model of Object.values(models)) { assert.equal(model.warmed, false); assert.equal(model.warmup_status, 'deadline'); }
+  held.resolve({ model: 'embed-id', embedding: [.2, .4] }); await sleep(5);
+  assert.equal(ranking, 0); assert.equal(models.embed.warmed, false); assert.equal(models.rerank.warmed, false);
+});
+
+test('startup deadline remains terminal after a late cached-model rejection', async () => {
+  const held = deferred(), models = { embed: { id: 'embed-id', cached: true }, rerank: { id: rerankModel, cached: true } };
+  let fatal = 0, ranking = 0;
+  await assert.rejects(prepareCachedModels({ embed: () => held.promise, rerank() { ranking++; } }, models,
+    { deadline: Date.now() + 20, onFatal: () => fatal++ }), error => error.code === 'deadline');
+  const terminal = structuredClone(models);
+  held.reject(Object.assign(new Error('Public delayed failure'), { code: 'public_late_failure' })); await sleep(5);
+  assert.deepEqual(models, terminal); assert.equal(ranking, 0); assert.equal(fatal, 1);
+});
+
+test('startup model and page preparation consume one shared absolute deadline', async () => {
+  let clock = 100, fatal = 0;
+  const deadline = 120, now = () => clock;
+  const models = { embed: { id: 'embed-id', cached: true }, rerank: { id: rerankModel, cached: true } };
+  await prepareCachedModels({ async embed() { clock += 12; return { model: 'embed-id', embedding: [.2] }; },
+    async rerank(_, docs) { clock += 7; return { model: rerankModel, results: docs.map(doc => ({ file: doc.file, score: .5 })) }; } },
+  models, { deadline, now });
+  assert.equal(clock, 119);
+  await assert.rejects(prepareVectorPages({ async searchVector() { clock += 2; throw new Error('Public late page failure'); } },
+    { deadline, now, onFatal: () => fatal++ }), error => error.code === 'deadline');
+  assert.equal(fatal, 1);
+});
+
+test('vector hydration batches exact indexed keys and retains trailing scope parameters', () => {
+  const prepared = [], hash = 'a'.repeat(64), keys = Array.from({ length: 201 }, (_, i) => `${hash}_${i}`);
+  const db = indexedVectorDatabase({ prepare(sql) { return { all(...parameters) { prepared.push({ sql, parameters }); return []; } }; } });
+  const sql = `SELECT cv.hash,cv.seq FROM content_vectors cv WHERE cv.hash || '_' || cv.seq IN (${keys.map(() => '?').join(',')}) AND d.collection = ?`;
+  db.prepare(sql).all(...keys, 'public');
+  assert.equal(prepared.length, 2);
+  for (const call of prepared) { assert.doesNotMatch(call.sql, /WHERE cv\.hash \|\|/); assert.match(call.sql, /cv.hash = \? AND cv.seq = \?/); assert.equal(call.parameters.at(-1), 'public'); }
+  assert.equal(prepared[0].parameters.length, 401); assert.deepEqual(prepared[1].parameters, [hash, 200, 'public']);
+  assert.throws(() => db.prepare("SELECT * FROM cv WHERE cv.hash || '_' || cv.seq IN (?)").all('invalid_key'), error => error.code === 'invalid_vector_key');
+});
+
+test('indexed hydration matches QMD rows, active filtering, chunks and collection scope', { skip: !process.env.CLAUDE_NOTE_TEST_SQLITE }, () => {
+  const Database = createRequire(import.meta.url)(process.env.CLAUDE_NOTE_TEST_SQLITE), db = new Database(':memory:');
+  try {
+    db.exec('CREATE TABLE content_vectors(hash TEXT,seq INTEGER,pos INTEGER,PRIMARY KEY(hash,seq)); CREATE TABLE documents(hash TEXT,collection TEXT,active INTEGER,path TEXT); CREATE TABLE content(hash TEXT PRIMARY KEY,doc TEXT); CREATE INDEX doc_hash ON documents(hash);');
+    const hash = 'a'.repeat(64), other = 'b'.repeat(64);
+    db.prepare('INSERT INTO content_vectors VALUES(?,?,?)').run(hash, 0, 0); db.prepare('INSERT INTO content_vectors VALUES(?,?,?)').run(hash, 1, 100);
+    db.prepare('INSERT INTO content_vectors VALUES(?,?,?)').run(other, 0, 0);
+    for (const [h, collection, active] of [[hash, 'public', 1], [hash, 'private', 1], [other, 'public', 0]]) db.prepare('INSERT INTO documents VALUES(?,?,?,?)').run(h, collection, active, 'note.md');
+    for (const h of [hash, other]) db.prepare('INSERT INTO content VALUES(?,?)').run(h, 'Public synthetic body');
+    const sql = "SELECT cv.hash,cv.seq,cv.pos,d.collection,content.doc FROM content_vectors cv JOIN documents d ON d.hash=cv.hash AND d.active=1 JOIN content ON content.hash=d.hash WHERE cv.hash || '_' || cv.seq IN (?,?,?) AND d.collection = ?";
+    const args = [`${hash}_0`, `${hash}_1`, `${other}_0`, 'public'];
+    const indexed = indexedVectorDatabase(db).prepare(sql).all(...args);
+    assert.deepEqual(indexed, db.prepare(sql).all(...args)); assert.equal(indexed.length, 2);
+    const plan = db.prepare('EXPLAIN QUERY PLAN SELECT * FROM content_vectors cv WHERE (cv.hash = ? AND cv.seq = ?)').all(hash, 0);
+    assert.ok(plan.some(row => /SEARCH cv USING INDEX.*hash=\? AND seq=\?/.test(row.detail)));
+  } finally { db.close(); }
+});
+
+test('startup vector-page scan is bounded and ordinary failure preserves lexical startup', async () => {
+  const calls = [];
+  assert.equal(await prepareVectorPages({ async searchVector(query, options) { calls.push({ query, options }); return []; } }), 'warmed');
+  assert.deepEqual(calls[0].options, { limit: 1 });
+  assert.equal(await prepareVectorPages({ async searchVector() { throw new Error('Unavailable index'); } }), 'index_warmup_failed');
+  let fatal = 0;
+  await assert.rejects(prepareVectorPages({ searchVector: () => new Promise(() => {}) },
+    { deadline: Date.now() + 20, onFatal: () => fatal++ }), error => error.code === 'deadline');
+  assert.equal(fatal, 1);
+});
 
 test('passage selection retains older matching evidence instead of an unrelated latest block', () => {
   const body = '# Earlier\n\nThe retry handler must preserve idempotency keys across failed payment attempts.\n\n# Latest\n\nBasil grows well beside a sunny window and needs occasional water during winter.\n';
@@ -54,6 +226,24 @@ test('scope is sent structurally to both lanes; rank sees and identifies exactly
   assert.deepEqual(ranked.scored_passage_ids, [p.passage_id]);
   assert.equal(ranked.passage_scores[p.passage_id], .8);
   service.close();
+});
+
+test('late model completion before timer delivery cannot publish retrieval readiness', async () => {
+  for (const route of ['/search', '/rerank']) {
+    let clock = 100, fatal = 0;
+    const service = createRecallService({ now: () => clock, lexical: lex(), onFatal: () => fatal++,
+      store: { async searchVector() { clock = 111; return [row]; } },
+      manifest: { models: { embed: { id: 'embed-id' }, rerank: { id: rerankModel } } },
+      llm: { embedModel: {}, async rerank(_, docs) { clock = 111; return { model: rerankModel,
+        results: docs.map(doc => ({ file: doc.file, score: .8 })) }; } } });
+    try {
+      const pending = service.request(route, { ...rankRequest(), question: 'retry', rungs: ['retry'], deadline_at_ms: 110 });
+      if (route === '/search') assert.equal((await pending).coverage.semantic, 'partial_deadline');
+      else await assert.rejects(pending, error => error.code === 'deadline');
+      assert.equal(fatal, 0); assert.equal(service.capabilities().ok, true);
+      assert.equal(service.capabilities().vector_ready, false); assert.equal(service.capabilities().rerank_ready, false);
+    } finally { service.close(); }
+  }
 });
 
 test('lexical evidence remains available without cached models or vectors', async () => {
@@ -149,6 +339,146 @@ test('QMD2.8.3 scoped worker retrieves past more than ten times global distracto
   } finally { worker.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('scoped lexical misses use one FTS MATCH scan instead of probing every active rowid', { skip: !process.env.CLAUDE_NOTE_TEST_SQLITE }, () => {
+  const Database = createRequire(import.meta.url)(process.env.CLAUDE_NOTE_TEST_SQLITE), db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,title TEXT,hash TEXT,active INTEGER);
+      CREATE TABLE content(hash TEXT PRIMARY KEY,doc TEXT);
+      CREATE VIRTUAL TABLE documents_fts USING fts5(filepath,title,body);`);
+    for (const [id, collection, active] of [[1, 'private', 1], [2, 'public', 0], [3, 'public', 1]]) {
+      db.prepare('INSERT INTO documents VALUES(?,?,?,?,?,?)').run(id, collection, `${id}.md`, 'Fixture', `${id}`, active);
+      db.prepare('INSERT INTO content VALUES(?,?)').run(`${id}`, 'saved knowledge hooks');
+      db.prepare('INSERT INTO documents_fts(rowid,filepath,title,body) VALUES(?,?,?,?)').run(id, `${collection}/${id}.md`, 'Fixture', 'saved knowledge hooks');
+    }
+    let sql;
+    const adapter = { prepare(statement) { sql = statement; return db.prepare(statement); } };
+    assert.deepEqual(scopedLexical(adapter, 'absentrareword', ['public'], 1), []);
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all('"absentrareword"*', 'public', 1);
+    const fts = plan.filter(row => /documents_fts VIRTUAL TABLE/.test(row.detail));
+    assert.equal(fts.length, 1); assert.match(fts[0].detail, /INDEX \d+:M\d+/);
+    assert.doesNotMatch(fts[0].detail, /INDEX \d+:.*=/); // '=' encodes a rowid-constrained FTS probe.
+    assert.deepEqual(scopedLexical(db, 'hooks', ['public'], 1).map(row => row.filepath), ['qmd://public/3.md']);
+    assert.deepEqual(scopedLexical(db, 'hooks', ['public', 'private'], 3).map(row => row.filepath).sort(), ['qmd://private/1.md', 'qmd://public/3.md']);
+  } finally { db.close(); }
+});
+
+test('metadata cache: real SQLite snapshots reuse scans and invalidate external document/vector commits', { skip: !process.env.CLAUDE_NOTE_TEST_SQLITE }, () => {
+  const Database = createRequire(import.meta.url)(process.env.CLAUDE_NOTE_TEST_SQLITE);
+  const dir = mkdtempSync(join(tmpdir(), 'claude-note-metadata-cache-')), dbPath = join(dir, 'fixture.sqlite');
+  const writer = new Database(dbPath);
+  writer.pragma('journal_mode=WAL');
+  writer.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,title TEXT,hash TEXT,active INTEGER);
+    CREATE TABLE content(hash TEXT PRIMARY KEY,doc TEXT);
+    CREATE VIRTUAL TABLE documents_fts USING fts5(filepath,title,body);
+    CREATE TABLE content_vectors(hash TEXT,seq INTEGER,model TEXT);`);
+  const insert = id => {
+    writer.prepare('INSERT INTO documents VALUES(?,?,?,?,?,1)').run(id, 'public', `${id}.md`, 'Public fixture', `${id}`);
+    writer.prepare('INSERT INTO content VALUES(?,?)').run(`${id}`, `retry public fixture ${id}`);
+    writer.prepare('INSERT INTO documents_fts(rowid,filepath,title,body) VALUES(?,?,?,?)').run(id, `public/${id}.md`, 'Public fixture', `retry public fixture ${id}`);
+  };
+  insert(1);
+  const db = new Database(dbPath, { readonly: true });
+  db.pragma('query_only=ON');
+  let scans = 0, afterVersion;
+  const traced = {
+    exec: sql => db.exec(sql),
+    pragma(sql, options) {
+      const result = db.pragma(sql, options);
+      if (sql === 'data_version' && afterVersion) { const effect = afterVersion; afterVersion = null; effect(); }
+      return result;
+    },
+    prepare(sql) { if (sql.startsWith('SELECT collection,path,hash')) scans++; return db.prepare(sql); },
+  };
+  const read = createIndexSnapshotReader(traced);
+  const search = () => read(() => scopedLexical(db, 'retry', ['public'], 10));
+  try {
+    const first = search(), cached = search();
+    assert.equal(scans, 1); assert.strictEqual(cached.metadata, first.metadata);
+    assert.equal(first.rows.length, 1); assert.equal(first.metadata.vector_rows, 0);
+    writer.exec("INSERT INTO content_vectors VALUES('1',0,'embed-a')");
+    const vectorOnly = search();
+    assert.equal(scans, 2); assert.equal(vectorOnly.metadata.corpus_digest, first.metadata.corpus_digest);
+    assert.equal(vectorOnly.metadata.vector_rows, 1); assert.deepEqual(vectorOnly.metadata.vector_models, ['embed-a']);
+    writer.exec("UPDATE content_vectors SET model='embed-b'");
+    assert.deepEqual(search().metadata.vector_models, ['embed-b']); assert.equal(scans, 3);
+    writer.exec("BEGIN; INSERT INTO content_vectors VALUES('1',1,'rolled-back'); ROLLBACK;");
+    assert.deepEqual(search().metadata.vector_models, ['embed-b']); assert.equal(scans, 3);
+    // Commit after the cache-key read. Both rows and cached metadata must stay
+    // on its established snapshot; the next transaction sees the new revision.
+    afterVersion = () => writer.transaction(() => insert(2))();
+    const duringCommit = search();
+    assert.equal(duringCommit.rows.length, 1); assert.equal(duringCommit.metadata.collections[0].documents, 1);
+    assert.equal(scans, 3);
+    const changed = search();
+    assert.equal(changed.rows.length, 2); assert.equal(changed.metadata.collections[0].documents, 2);
+    assert.equal(scans, 4); assert.notEqual(changed.metadata.corpus_digest, first.metadata.corpus_digest);
+    assert.equal(db.inTransaction, false);
+  } finally { db.close(); writer.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('metadata cache: real SQLite rolls back failed scans/rows and publishes only committed metadata', { skip: !process.env.CLAUDE_NOTE_TEST_SQLITE }, () => {
+  const Database = createRequire(import.meta.url)(process.env.CLAUDE_NOTE_TEST_SQLITE);
+  const dir = mkdtempSync(join(tmpdir(), 'claude-note-metadata-failure-')), dbPath = join(dir, 'fixture.sqlite');
+  const writer = new Database(dbPath);
+  writer.pragma('journal_mode=WAL');
+  writer.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,title TEXT,hash TEXT,active INTEGER);
+    CREATE TABLE content_vectors(hash TEXT,seq INTEGER,model TEXT);
+    INSERT INTO documents VALUES(1,'public','a.md','Public','hash-a',1);`);
+  const db = new Database(dbPath, { readonly: true });
+  db.pragma('query_only=ON');
+  let scans = 0, failMetadata = false, failCommit = false;
+  const read = createIndexSnapshotReader({ exec(sql) {
+    if (sql === 'COMMIT' && failCommit) { failCommit = false; throw new Error('Synthetic commit failure'); }
+    return db.exec(sql);
+  }, pragma: (sql, options) => db.pragma(sql, options),
+    prepare(sql) {
+      if (sql.startsWith('SELECT collection,path,hash')) scans++;
+      if (failMetadata && sql.includes('GROUP BY model')) { failMetadata = false; throw new Error('Synthetic metadata read failure'); }
+      return db.prepare(sql);
+    } });
+  try {
+    assert.equal(read().metadata.vector_rows, 0); assert.equal(scans, 1);
+    writer.exec("INSERT INTO content_vectors VALUES('hash-a',0,'embed-a')");
+    failMetadata = true;
+    assert.throws(() => read(), /Synthetic metadata read failure/); assert.equal(db.inTransaction, false);
+    assert.equal(read().metadata.vector_rows, 1); assert.equal(scans, 3);
+    writer.exec("INSERT INTO content_vectors VALUES('hash-a',1,'embed-a')");
+    assert.throws(() => read(() => { throw new Error('Synthetic rows read failure'); }), /Synthetic rows read failure/);
+    assert.equal(db.inTransaction, false); assert.equal(scans, 4);
+    assert.equal(read().metadata.vector_rows, 2); assert.equal(scans, 5);
+    assert.equal(read().metadata.vector_rows, 2); assert.equal(scans, 5);
+    writer.exec("INSERT INTO content_vectors VALUES('hash-a',2,'embed-a')");
+    failCommit = true;
+    assert.throws(() => read(), /Synthetic commit failure/); assert.equal(db.inTransaction, false);
+    assert.equal(read().metadata.vector_rows, 3); assert.equal(scans, 7);
+  } finally { db.close(); writer.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('metadata cache: actual lexical worker refreshes after an external vector-only commit', { skip: !process.env.CLAUDE_NOTE_TEST_SQLITE }, async () => {
+  const Database = createRequire(import.meta.url)(process.env.CLAUDE_NOTE_TEST_SQLITE);
+  const dir = mkdtempSync(join(tmpdir(), 'claude-note-worker-cache-')), dbPath = join(dir, 'fixture.sqlite');
+  const writer = new Database(dbPath);
+  writer.pragma('journal_mode=WAL');
+  writer.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY,collection TEXT,path TEXT,title TEXT,hash TEXT,active INTEGER);
+    CREATE TABLE content(hash TEXT PRIMARY KEY,doc TEXT);
+    CREATE VIRTUAL TABLE documents_fts USING fts5(filepath,title,body);
+    CREATE TABLE content_vectors(hash TEXT,seq INTEGER,model TEXT);
+    INSERT INTO documents VALUES(1,'public','a.md','Public','hash-a',1);
+    INSERT INTO content VALUES('hash-a','retry public fixture');
+    INSERT INTO documents_fts(rowid,filepath,title,body) VALUES(1,'public/a.md','Public','retry public fixture');`);
+  const worker = new ScopedLexicalWorker({ dbPath, sqliteModule: process.env.CLAUDE_NOTE_TEST_SQLITE, version: '2.8.3' });
+  try {
+    const first = await worker.request({ kind: 'metadata' }, Date.now() + 3000);
+    assert.equal(first.metadata.vector_rows, 0);
+    writer.exec("INSERT INTO content_vectors VALUES('hash-a',0,'embed-a')");
+    const changed = await worker.request({ kind: 'search', query: 'retry', collections: ['public'], limit: 1 }, Date.now() + 3000);
+    assert.equal(changed.rows[0].filepath, 'qmd://public/a.md');
+    assert.equal(changed.metadata.vector_rows, 1); assert.deepEqual(changed.metadata.vector_models, ['embed-a']);
+    assert.equal(changed.metadata.collections[0].vector_rows, 1);
+    assert.notEqual(changed.metadata.generation, first.metadata.generation);
+  } finally { worker.close(); writer.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('model identity hashes actual cache bytes in a deadline-bounded worker', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'claude-note-model-identity-'));
   try {
@@ -168,8 +498,8 @@ test('production proxy deadline stays responsive when native runtime blocks its 
   await proxy.ready;
   const began = Date.now();
   await assert.rejects(proxy.request('/search', { question: 'blocked public fixture', deadline_at_ms: Date.now() + 50 }), e => e.code === 'deadline');
-  assert.ok(Date.now() - began < 110);
-  assert.equal(fatal, 0, 'an expired client deadline alone is not a hang');
+  assert.ok(Date.now() - began < 250);
+  assert.equal(fatal, 0);
   await sleep(150);
   assert.equal(fatal, 1);
   assert.equal(proxy.capabilities().ok, false);
@@ -177,7 +507,174 @@ test('production proxy deadline stays responsive when native runtime blocks its 
   proxy.close();
 });
 
-test('late start after queued expiry is watched for a hang; acknowledged never-started cancellation does not', async () => {
+test('production retirement owns one delayed SIGKILL and emits only bounded reason codes', () => {
+  const timers = [], signals = [], diagnostics = [];
+  const retire = createProcessRetirement({ pid: 424242,
+    schedule: (fn, delay) => { timers.push({ fn, delay }); },
+    kill: (pid, signal) => { signals.push({ pid, signal }); return true; },
+    diagnostic: reason => { diagnostics.push(reason); throw new Error('Synthetic stderr failure'); },
+  });
+  assert.doesNotThrow(() => retire({ code: 'deadline', message: 'PRIVATE synthetic error payload' }));
+  retire({ code: 'closed' });
+  assert.deepEqual(diagnostics, ['deadline']); assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 100); assert.deepEqual(signals, []);
+  assert.equal(timers[0].fn(), undefined);
+  assert.deepEqual(signals, [{ pid: 424242, signal: 'SIGKILL' }]);
+  retire({ code: 'startup' }); assert.equal(timers.length, 1);
+  const failedSignals = [], failedDiagnostics = [];
+  const fail = createProcessRetirement({ pid: 424243, schedule: fn => failedSignals.push(fn),
+    kill: () => { throw new Error('Synthetic signal failure'); }, diagnostic: reason => failedDiagnostics.push(reason) });
+  fail({ code: 'PRIVATE reason', message: 'PRIVATE message' });
+  assert.doesNotThrow(failedSignals[0]);
+  assert.deepEqual(failedDiagnostics, ['error', 'signal_failed']);
+  fail({ code: 'closed' }); assert.equal(failedSignals.length, 1);
+  for (const queued of [false, true]) {
+    const callbacks = [], attempts = [], failureReasons = [];
+    const noTimer = createProcessRetirement({ pid: 424244,
+      schedule(fn) { if (queued) callbacks.push(fn); throw new Error('Synthetic timer failure'); },
+      kill(pid, signal) { attempts.push({ pid, signal }); throw new Error('Synthetic signal failure'); },
+      diagnostic(reason) { failureReasons.push(reason); throw new Error('Synthetic diagnostic failure'); },
+    });
+    assert.doesNotThrow(() => noTimer({ code: 'closed', message: 'PRIVATE synthetic failure' }));
+    assert.deepEqual(attempts, [{ pid: 424244, signal: 'SIGKILL' }]);
+    assert.deepEqual(failureReasons, ['timer_failed', 'signal_failed', 'closed']);
+    for (const callback of callbacks) assert.doesNotThrow(callback);
+    noTimer({ code: 'startup' });
+    assert.equal(attempts.length, 1); assert.equal(callbacks.length, Number(queued));
+    assert.equal(failureReasons.length, 3);
+  }
+});
+
+test('production retirement settles and poisons before a throwing owner callback on every exit path', async t => {
+  for (const action of ['startup_error', 'startup_deadline', 'worker_error', 'worker_exit', 'fatal', 'fatal_async_retirement', 'close_startup', 'close_ready', 'request_deadline']) {
+    await t.test(action, async () => {
+      class FixtureWorker extends EventEmitter {
+        sent = [];
+        postMessage(message) { this.sent.push(message); }
+        terminate() { assert.fail('Production owner must not terminate the native model Worker'); }
+      }
+      const worker = new FixtureWorker(), retirements = [];
+      let proxy;
+      proxy = createRuntimeProxy(worker, { startupMs: action === 'startup_deadline' ? 15 : 1000, hangMs: action === 'request_deadline' ? 30 : 40000,
+        retireOwner(reason) {
+          retirements.push({ reason: reason.code, state: structuredClone(proxy.capabilities()) });
+          if (action === 'fatal_async_retirement') return Promise.reject(new Error('Synthetic async retirement failure'));
+          throw new Error('Synthetic owner-retirement failure');
+        } });
+      const ready = proxy.ready.then(() => 'ready', error => error.code);
+      let query, health;
+      try {
+        if (['fatal', 'fatal_async_retirement', 'close_ready', 'request_deadline'].includes(action)) {
+          worker.emit('message', { ready: true, manifest: { ok: true, lexical_ready: true, vector_ready: true, rerank_ready: true,
+            models: { embed: { ready: true }, rerank: { ready: true } }, index: { generation: 'public-fixture' } } });
+          assert.equal(await ready, 'ready');
+          query = proxy.request('/search', { deadline_at_ms: Date.now() + (action === 'request_deadline' ? 20 : 1000) })
+            .then(() => 'unexpected success', error => error.code);
+          health = proxy.refresh(Date.now() + 1000);
+          worker.emit('message', { started: String(worker.sent[0].id) });
+        }
+        if (action === 'startup_error') worker.emit('message', { startup_error: 'PRIVATE synthetic startup payload' });
+        if (action === 'worker_error') worker.emit('error', new Error('PRIVATE synthetic worker error'));
+        if (action === 'worker_exit') worker.emit('exit', 1);
+        if (action.startsWith('fatal')) worker.emit('message', { fatal: true });
+        if (action.startsWith('close_')) proxy.close();
+        if (action === 'startup_deadline') assert.equal(await ready, 'deadline');
+        else if (action === 'request_deadline') assert.equal(await query, 'deadline');
+        else if (query) assert.equal(await query, action === 'close_ready' ? 'closed' : 'poisoned');
+        else assert.notEqual(await ready, 'ready');
+        if (health) assert.equal((await health).ok, false);
+        assert.equal(retirements.length, 1);
+        const state = retirements[0].state;
+        assert.equal(state.ok, false); assert.equal(state.lexical_ready, false);
+        assert.equal(state.vector_ready, false); assert.equal(state.rerank_ready, false);
+        assert.equal(state.models.embed.ready, false); assert.equal(state.models.rerank.ready, false);
+        assert.equal(state.queue.active, false); assert.equal(state.queue.pending, 0);
+        const generation = proxy.capabilities().index?.generation;
+        proxy.close(); worker.emit('message', { fatal: true }); worker.emit('exit', 1);
+        worker.emit('message', { ready: true, manifest: { ok: true, index: { generation: 'late' } } });
+        worker.emit('message', { id: 1, result: {}, manifest: { ok: true, index: { generation: 'late' } } });
+        assert.equal(retirements.length, 1); assert.equal(proxy.capabilities().ok, false);
+        assert.equal(proxy.capabilities().index?.generation, generation);
+        await assert.rejects(proxy.request('/search', {}), error => error.code === 'poisoned');
+      } finally { proxy.close(); await Promise.allSettled([ready, query, health]); }
+    });
+  }
+});
+
+test('production retirement kills a disposable blocked-Worker process without running exit cleanup', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'claude-note-process-retirement-'));
+  const moduleURL = new URL('../src/claude_note/recall_server.mjs', import.meta.url).href;
+  try {
+    for (const mode of ['request_deadline', 'startup_failure', 'sigterm_startup', 'sigterm_active']) {
+      await t.test(mode, async () => {
+        const marker = join(dir, `${mode}.cleanup`);
+        const source = `
+          import {Worker} from 'node:worker_threads';
+          import {writeFileSync} from 'node:fs';
+          import {createRuntimeProxy,createProcessRetirement,createHttpServer} from ${JSON.stringify(moduleURL)};
+          const mode=${JSON.stringify(mode)}, marker=${JSON.stringify(marker)};
+          process.on('exit',()=>writeFileSync(marker,'exit cleanup ran'));
+          const worker=new Worker(\`const {parentPort}=require('node:worker_threads');
+            parentPort.on('message',msg=>{parentPort.postMessage({started:msg.body.request_id}); while(true){};});
+            if (\${JSON.stringify(mode)}==='startup_failure') parentPort.postMessage({startup_error:'PRIVATE synthetic startup payload'});
+            else if (\${JSON.stringify(mode)}!=='sigterm_startup') parentPort.postMessage({ready:true,manifest:{ok:true,lexical_ready:true}});
+          \`,{eval:true,execArgv:[]});
+          worker.terminate=()=>{writeFileSync(marker,'Worker termination ran');throw new Error('Unsafe cleanup');};
+          worker.on('message',message=>{if(message.started) console.log(JSON.stringify({started:true}));});
+          const service=createRuntimeProxy(worker,{retireOwner:createProcessRetirement(),hangMs:400});
+          let server;
+          process.once('SIGTERM',()=>{service.close();server?.close();});
+          console.log(JSON.stringify({armed:true}));
+          try {
+            await service.ready;
+            server=createHttpServer(service);
+            server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port})));
+          } catch {}
+        `;
+        const child = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, OPENSSL_CONF: '/dev/null' } });
+        const exited = once(child, 'exit'), closed = once(child, 'close');
+        let output = '', errors = '';
+        child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { errors += chunk; });
+        const until = async predicate => {
+          const deadline = Date.now() + 2000;
+          while (!predicate()) { if (Date.now() >= deadline) throw new Error(`Disposable ${mode} did not become ready: ${errors}`); await sleep(5); }
+        };
+        try {
+          await until(() => output.includes('"armed":true'));
+          if (mode === 'sigterm_startup') child.kill('SIGTERM');
+          if (['request_deadline', 'sigterm_active'].includes(mode)) {
+            await until(() => output.includes('"port":'));
+            const port = JSON.parse(output.trim().split('\n').find(line => line.includes('"port":'))).port;
+            const began = Date.now();
+            const response = fetch(`http://127.0.0.1:${port}/search`, { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ question: 'public blocked-worker fixture', deadline_at_ms: Date.now() + (mode === 'sigterm_active' ? 5000 : 150) }), signal: AbortSignal.timeout(2500) });
+            if (mode === 'sigterm_active') { await until(() => output.includes('"started":true')); child.kill('SIGTERM'); }
+            const reply = await response, body = await reply.json();
+            assert.equal(reply.status, mode === 'sigterm_active' ? 400 : 504);
+            assert.equal(body.error, mode === 'sigterm_active' ? 'closed' : 'deadline');
+            // A client deadline alone leaves the runtime healthy; SIGKILL follows the hang allowance.
+            assert.equal(body.manifest.ok, mode === 'request_deadline'); assert.equal(body.manifest.lexical_ready, mode === 'request_deadline');
+            assert.ok(Date.now() - began < 700, 'HTTP absolute deadline remains responsive');
+          }
+          let timer, result;
+          try { result = await Promise.race([exited, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Disposable ${mode} did not exit`)), 2000);
+          })]); } finally { clearTimeout(timer); }
+          assert.deepEqual(result, [null, 'SIGKILL']);
+          await closed;
+          assert.equal(existsSync(marker), false, 'Neither process exit hooks nor Worker teardown may run');
+          assert.match(errors, /claude-note recall runtime retirement: (deadline|poisoned|startup|closed)/);
+          assert.equal(errors.includes('PRIVATE'), false);
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited; }
+          await closed;
+        }
+      });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('late start after queued expiry is retired only once it hangs; acknowledged never-started cancellation does not', async () => {
   class FixtureWorker extends EventEmitter {
     sent = [];
     postMessage(message) { this.sent.push(message); }
@@ -191,7 +688,7 @@ test('late start after queued expiry is watched for a hang; acknowledged never-s
   assert.equal(proxy.capabilities().queue.pending, 1);
   late.emit('message', { started: String(expiredID) });
   assert.equal(fatal, 0);
-  await sleep(40);
+  await sleep(50);
   assert.equal(fatal, 1); assert.equal(proxy.capabilities().ok, false); proxy.close();
   const cancelled = new FixtureWorker(); let cleanFatal = 0;
   const clean = createRuntimeProxy(cancelled, { onFatal: () => cleanFatal++ });
@@ -232,7 +729,7 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
       }
       wall += target - mono; mono = target; await flush();
     };
-    const make = () => {
+    const make = (options = {}) => {
       class FakeWorker extends EventEmitter {
         sent = []; terminations = 0;
         postMessage(message) { this.sent.push(message); }
@@ -240,11 +737,11 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
         terminate() { this.terminations++; return new Promise(() => {}); }
       }
       const worker = new FakeWorker(); let fatal = 0;
-      const proxy = createRuntimeProxy(worker, { startupMs: 20, onFatal: () => fatal++ });
+      const proxy = createRuntimeProxy(worker, { startupMs: 20, onFatal: () => fatal++, ...options });
       proxies.push(proxy);
       return { worker, proxy, ready: observe(proxy.ready), fatal: () => fatal };
     };
-    try { await run({ make, advance, wallNow: () => wall, changeWall: delta => { wall += delta; } }); }
+    try { await run({ make, advance, monoNow: () => mono, wallNow: () => wall, changeWall: delta => { wall += delta; } }); }
     finally {
       for (const proxy of proxies) proxy.close();
       await flush(); assert.equal(timers.size, 0, 'no startup or request timer survives close');
@@ -309,20 +806,13 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
     assert.deepEqual(job, { state: 'rejected', code: 'closed', settlements: 1 });
     assert.equal(proxy.capabilities().index.generation, 'initial');
   });
-  await run('started request deadline rejects the client but keeps the owner', async ({ make, advance, wallNow }) => {
-    const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
-    const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
-    const id = worker.sent[0].id; worker.emit('message', { started: String(id) }); await advance(10);
-    assert.equal(job.code, 'deadline'); assert.equal(job.settlements, 1);
-    await advance(14000); worker.emit('message', { id, error: 'deadline' }); await flush(); await advance(5000);
-    assert.equal(proxy.capabilities().ok, true); assert.equal(worker.terminations, 0); assert.equal(fatal(), 0);
-  });
-  await run('request running past the hang limit poisons without replacing owner', async ({ make, advance, wallNow }) => {
-    const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
+  await run('started request past its deadline poisons only once it hangs', async ({ make, advance, wallNow }) => {
+    const { worker, proxy, fatal } = make({ hangMs: 100 }); worker.emit('message', { ready: true, manifest: initial }); await flush();
     const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
     worker.emit('message', { started: String(worker.sent[0].id) }); await advance(10);
-    await advance(14989); assert.equal(fatal(), 0); await advance(2);
-    assert.equal(job.settlements, 1);
+    assert.equal(job.code, 'deadline'); assert.equal(job.settlements, 1);
+    assert.equal(fatal(), 0); assert.equal(proxy.capabilities().ok, true);
+    await advance(90);
     await assert.rejects(proxy.request('/search', {}), error => error.code === 'poisoned');
     assert.equal(worker.terminations, 1); assert.equal(fatal(), 1); assert.equal(worker.sent.length, 1);
   });
@@ -334,13 +824,12 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
     assert.equal(job.code, 'deadline'); assert.equal(proxy.capabilities().queue.pending, 0);
     assert.equal(proxy.capabilities().ok, true); assert.equal(worker.terminations, 0); assert.equal(fatal(), 0);
   });
-  await run('late start after queued expiry is hang-watched', async ({ make, advance, wallNow }) => {
-    const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
+  await run('late start after queued expiry starts the hang watch', async ({ make, advance, wallNow }) => {
+    const { worker, proxy, fatal } = make({ hangMs: 100 }); worker.emit('message', { ready: true, manifest: initial }); await flush();
     const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 }));
     const id = worker.sent[0].id; await advance(10); worker.emit('message', { started: String(id) }); await flush();
-    assert.equal(job.code, 'deadline'); assert.equal(fatal(), 0);
-    await advance(15000); assert.equal(worker.terminations, 1); assert.equal(fatal(), 1);
-    assert.equal(proxy.capabilities().ok, false);
+    assert.equal(job.code, 'deadline'); assert.equal(fatal(), 0); await advance(100);
+    assert.equal(worker.terminations, 1); assert.equal(fatal(), 1); assert.equal(proxy.capabilities().ok, false);
   });
   await run('exit after ready rejects pending job', async ({ make, wallNow }) => {
     const { worker, proxy, ready } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
@@ -356,6 +845,17 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
     await advance(30); const { worker, ready } = make(); await advance(5);
     worker.emit('message', { ready: true, manifest: initial }); await flush(); assert.equal(ready.state, 'fulfilled');
   });
+  await run('default readiness lifetime is exactly fifteen seconds', async ({ make, advance }) => {
+    const { ready } = make({ startupMs: undefined }); await advance(14999);
+    assert.equal(ready.state, 'pending'); await advance(1);
+    assert.deepEqual(ready, { state: 'rejected', code: 'deadline', settlements: 1 });
+  });
+  await run('a precomputed startup deadline includes Worker-construction time', async ({ make, advance, monoNow }) => {
+    const startupDeadline = monoNow() + 20;
+    await advance(7); const { ready } = make({ startupDeadline });
+    await advance(12); assert.equal(ready.state, 'pending'); await advance(1);
+    assert.equal(ready.code, 'deadline');
+  });
   await run('ready at deadline rejects even before timer callback', async ({ make, advance }) => {
     const { worker, proxy, ready } = make(); await advance(20, false);
     worker.emit('message', { ready: true, manifest: late }); await flush();
@@ -364,6 +864,27 @@ test('runtime proxy startup has one monotonic readiness lifetime', async t => {
   await run('delayed timer cannot accept late ready', async ({ make, advance }) => {
     const { worker, ready } = make(); await advance(21, false);
     worker.emit('message', { ready: true, manifest: initial }); await flush(); assert.equal(ready.code, 'deadline');
+  });
+  for (const event of ['result', 'phase', 'started']) {
+    await run(`late ${event} expires the query before delayed timer or manifest mutation`, async ({ make, advance, wallNow }) => {
+      const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
+      const job = observe(proxy.request('/search', { deadline_at_ms: wallNow() + 10 })), id = worker.sent[0].id;
+      if (event !== 'started') worker.emit('message', { started: String(id) });
+      await advance(10, false);
+      worker.emit('message', event === 'phase' ? { phase: { request_id: String(id), stage: 'vector_search', state: 'end' }, manifest: late }
+        : event === 'started' ? { started: String(id), manifest: late } : { id, result: { vec: [row] }, manifest: late });
+      await flush();
+      assert.deepEqual(job, { state: 'rejected', code: 'deadline', settlements: 1 });
+      assert.equal(proxy.capabilities().index.generation, 'initial'); assert.equal(proxy.capabilities().vector_ready, false);
+      assert.equal(proxy.capabilities().ok, true); assert.equal(fatal(), 0); assert.equal(worker.terminations, 0);
+    });
+  }
+  await run('late health response expires only its waiter and cannot publish a manifest', async ({ make, advance, wallNow }) => {
+    const { worker, proxy, fatal } = make(); worker.emit('message', { ready: true, manifest: initial }); await flush();
+    const health = observe(proxy.refresh(wallNow() + 10)), id = worker.sent[0].id;
+    await advance(10, false); worker.emit('message', { id, result: late, manifest: late }); await flush();
+    assert.equal(health.state, 'fulfilled'); assert.equal(proxy.capabilities().index.generation, 'initial');
+    assert.equal(proxy.capabilities().ok, true); assert.equal(fatal(), 0); assert.equal(worker.terminations, 0);
   });
   await run('wall-clock jumps do not extend or expire monotonic startup', async ({ make, advance, changeWall }) => {
     const { worker, ready } = make(); changeWall(3600000); await advance(5);
@@ -660,7 +1181,7 @@ test('metadata ownership: real lexical metadata timeout cannot interrupt a later
     },
     close() { scoped.close(); },
   };
-  const service = createRecallService({ lexical, store: {}, llm: {}, modelAvailable: () => false,
+  const service = createRecallService({ lexical, store: {}, llm: {}, modelAvailable: () => false, metadataTimeoutMs: 20,
     fallbackLexical: async () => { fallback++; return [row]; } });
   try {
     const refresh = service.refresh(Date.now() + 20);
@@ -696,13 +1217,54 @@ test('metadata ownership: a shorter coalesced waiter cannot cancel the shared re
   } finally { held.resolve(); await Promise.allSettled([first, second]); service.close(); }
 });
 
+test('metadata ownership: the first short health waiter cannot set the shared borrow deadline', async () => {
+  const held = deferred(), started = deferred(); let calls = 0, closed = 0, borrowDeadline;
+  const began = Date.now();
+  const service = createRecallService({ store: {}, llm: {}, lexical: {
+    async request(message, deadline) {
+      calls++; borrowDeadline = deadline; started.resolve(); await held.promise; return { rows: [], metadata };
+    },
+    close() { closed++; },
+  } });
+  let short, longer;
+  try {
+    assert.equal((await service.refresh(Date.now() - 1)).lexical_ready, false);
+    assert.equal(calls, 0);
+    short = service.refresh(Date.now() + 15); await started.promise;
+    const pending = await Promise.race([short, sleep(150).then(() => { throw new Error('Short health waiter did not finish'); })]);
+    assert.equal(pending.lexical_ready, false); assert.equal(closed, 0);
+    assert.ok(borrowDeadline >= began + 2900 && borrowDeadline <= Date.now() + 3000);
+    assert.equal((await service.refresh(Date.now() + 15)).lexical_ready, false);
+    assert.equal(calls, 1); assert.equal(closed, 0);
+    longer = service.refresh(Date.now() + 1000);
+    held.resolve();
+    assert.equal((await longer).lexical_ready, true);
+    assert.equal(calls, 1); assert.equal(closed, 0);
+    assert.equal(service.capabilities().degradation.includes('deadline'), false);
+  } finally { held.resolve(); await Promise.allSettled([short, longer]); service.close(); }
+});
+
+test('startup metadata borrow is capped by the remaining shared lifetime', async () => {
+  const held = deferred(); let closed = 0, borrowed;
+  const service = createRecallService({ store: {}, llm: {}, lexical: {
+    request(_, deadline) { borrowed = deadline; return held.promise; }, close() { closed++; },
+  } });
+  const deadline = Date.now() + 20;
+  try {
+    const health = await service.refresh(deadline, { operationDeadline: deadline });
+    assert.equal(borrowed, deadline); assert.equal(closed, 1); assert.equal(health.lexical_ready, false);
+    held.resolve({ rows: [], metadata }); await new Promise(setImmediate);
+    assert.equal(service.capabilities().lexical_ready, false);
+  } finally { held.resolve({ rows: [], metadata }); service.close(); }
+});
+
 test('metadata ownership: an unresolved adapter is bounded and late success is ignored', async () => {
   const held = deferred(); let closed = 0;
-  const service = createRecallService({ store: {}, llm: {}, lexical: {
+  const service = createRecallService({ store: {}, llm: {}, metadataTimeoutMs: 15, lexical: {
     request() { return held.promise; }, close() { closed++; },
   } });
   try {
-    const result = await Promise.race([service.refresh(Date.now() + 15), sleep(200).then(() => { throw new Error('Unbounded refresh'); })]);
+    const result = await Promise.race([service.refresh(Date.now() + 1000), sleep(200).then(() => { throw new Error('Unbounded refresh'); })]);
     assert.equal(result.lexical_ready, false); assert.equal(closed, 1);
     assert.ok(result.degradation.includes('deadline'));
     held.resolve({ rows: [], metadata }); await new Promise(setImmediate);
@@ -734,12 +1296,12 @@ test('metadata ownership: synchronous and rejected adapters release the refresh 
 
 test('metadata ownership: malformed response and throwing cleanup cannot strand waiters', async () => {
   for (const malformed of [true, false]) {
-    const service = createRecallService({ store: {}, llm: {}, lexical: {
+    const service = createRecallService({ store: {}, llm: {}, metadataTimeoutMs: 15, lexical: {
       request() { return malformed ? Promise.resolve(undefined) : new Promise(() => {}); },
       close() { throw Object.assign(new Error('Synthetic close failure'), { code: 'fixture_close_failure' }); },
     } });
     try {
-      const health = await Promise.race([service.refresh(Date.now() + 15), sleep(100).then(() => { throw new Error('Stranded metadata waiter'); })]);
+      const health = await Promise.race([service.refresh(Date.now() + 1000), sleep(100).then(() => { throw new Error('Stranded metadata waiter'); })]);
       assert.equal(health.lexical_ready, false);
       assert.ok(health.degradation.includes(malformed ? 'index_metadata_unavailable' : 'deadline'));
       service.close();

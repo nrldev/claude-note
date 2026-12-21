@@ -38,7 +38,8 @@ def cmd_enqueue(args) -> int:
 
 def cmd_worker(args) -> int:
     """Handle worker command."""
-    return worker_module.run_worker(foreground=args.foreground, verbose=args.verbose)
+    return worker_module.run_worker(foreground=args.foreground, verbose=args.verbose,
+                                    capture_only=getattr(args, "capture_only", False))
 
 
 def cmd_drain(args) -> int:
@@ -270,6 +271,26 @@ def cmd_install_codex_hooks(args) -> int:
     return 0
 
 
+def cmd_install_antigravity_hooks(args) -> int:
+    import shutil
+    from pathlib import Path
+    from .antigravity import install_antigravity_plugin
+
+    exe = shutil.which("claude-note") or "claude-note"
+    path = Path(args.plugin_dir).expanduser()
+    changes = install_antigravity_plugin(
+        path,
+        exe,
+        include_rules=not args.no_rules,
+        include_skills=not args.no_skills,
+    )
+    if changes:
+        print(f"Configured Antigravity plugin at {path}: {', '.join(changes)}.")
+    else:
+        print(f"{path} already has the claude-note Antigravity plugin and hooks.")
+    return 0
+
+
 def _cmd_remember(args) -> int:
     from .remember import cmd_remember
     return cmd_remember(args)
@@ -285,14 +306,46 @@ def cmd_push(args) -> int:
     from . import push
     if args.install_agent:
         return install_push_agent()
+    list_revs = getattr(args, "list_revocations", False)
+    confirm_removed = getattr(args, "confirm_removed", False)
+    keep_revoked = getattr(args, "keep_revoked", False)
+    if getattr(args, "push_action", None) == "revocations" or list_revs or confirm_removed or keep_revoked:
+        if confirm_removed and keep_revoked:
+            print("claude-note push: choose either --confirm-removed or --keep", file=sys.stderr)
+            return 2
+        if confirm_removed or keep_revoked:
+            action = "confirm-removed" if confirm_removed else "keep"
+            try:
+                res = push.resolve_revocations(action, getattr(args, "sources", None) or [],
+                                               apply_all=getattr(args, "all", False))
+            except ValueError as exc:
+                print(f"claude-note push revocations: {exc}", file=sys.stderr)
+                return 2
+            print(f"Resolved {res['resolved']} revocation(s) ({action}); {res['remaining']} remaining.")
+            return 0
+        revs = push.list_revocations()
+        if not revs:
+            print("No queued revocations.")
+            return 0
+        for rev in revs:
+            dest = rev.get("destination") or {}
+            org = dest.get("organizationId", "") if isinstance(dest, dict) else ""
+            rev_sha = str(rev.get("revision", ""))[:12]
+            print(f"  {rev.get('source', '')}  reason={rev.get('reason', 'unknown')}  rev={rev_sha}  org={org}")
+        print("\nResolve with: claude-note push revocations --confirm-removed <source...> (or --all)")
+        print("          or: claude-note push revocations --keep <source...> (or --all)")
+        return 0
     counts = push.run(dry_run=args.dry_run, limit=args.limit, resend_legacy=args.resend_legacy)
     label = "would push" if args.dry_run else "pushed"
     print(f"{label}: {counts['pushed']}  unchanged: {counts['unchanged']}  redacted: {counts['redacted']}  "
           f"skipped: {counts['skipped']}  skipped:stub: {counts['skipped_stub']}  errors: {counts['errors']}  "
-          f"legacy deferred: {counts['legacy_deferred']}  (not eligible: {counts['not_eligible']})")
-    if counts.get("stopped"):
-        print(f"stopped early: {counts['stopped']}")
-    return 1 if counts["errors"] else 0
+          f"local only: {counts['local_only']}  policy denied: {counts['policy_denied']}  "
+          f"legacy deferred: {counts['legacy_deferred']}  "
+          f"unknown outcomes: {counts['unknown_outcomes']}  revocations pending: {counts['revocations_pending']}  "
+          f"revocations cleared: {counts['revocations_cleared']}  (not eligible: {counts['not_eligible']})")
+    for problem in counts.get("problems", []):
+        print(f"blocked: {problem}")
+    return 1 if counts.get("problems") or counts["errors"] else 0
 
 
 PUSH_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -525,6 +578,26 @@ def cmd_update(args) -> int:
     return result.returncode
 
 
+def cmd_dream(args: argparse.Namespace) -> int:
+    """Distill sessions/notes into `_profile.md` and `_ledger.md`."""
+    from pathlib import Path
+    from . import dream
+
+    target = Path(args.directory).expanduser().resolve()
+    if not target.is_dir():
+        print(f"Error: directory not found: {target}", file=sys.stderr)
+        return 1
+    profile_p, ledger_p, count = dream.dream_directory(
+        target,
+        use_llm=bool(args.llm),
+        model=args.model,
+        backend=getattr(args, "backend", None),
+        batch_size=args.batch_size,
+    )
+    print(f"Dreamed {count} notes -> {profile_p.name}, {ledger_p.name}")
+    return 0
+
+
 def main() -> int:
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -548,6 +621,8 @@ def main() -> int:
     worker_parser.add_argument(
         "--verbose", "-v", action="store_true", help="Verbose logging"
     )
+    worker_parser.add_argument("--capture-only", action="store_true",
+                               help="Capture local notes while preserving pending model work")
     worker_parser.set_defaults(func=cmd_worker)
 
     # drain command
@@ -637,15 +712,27 @@ def main() -> int:
     push_parser = subparsers.add_parser(
         "push", help="Push curated notes (redacted) to the shared Foresyn vault inbox"
     )
+    push_parser.add_argument("push_action", nargs="?", choices=["revocations"],
+                             help="Optional sub-action: 'revocations' lists or resolves queued revocations")
+    push_parser.add_argument("sources", nargs="*", help="Source path(s) for revocation resolution")
     push_parser.add_argument("--dry-run", "-n", action="store_true", help="Count only; no network")
     push_parser.add_argument("--limit", type=int, default=0, help="Push at most N notes this run")
     push_parser.add_argument("--resend-legacy", action="store_true",
                              help="Explicitly send unchanged legacy notes whose previous destination is unknown")
     push_parser.add_argument("--install-agent", action="store_true", help="Install the daily 03:00 launchd agent")
+    push_parser.add_argument("--list-revocations", action="store_true", help="List queued revocations needing review")
+    push_parser.add_argument("--confirm-removed", action="store_true",
+                             help="Acknowledge matching queued revocation(s) as removed remotely")
+    push_parser.add_argument("--keep", "--keep-revoked", dest="keep_revoked", action="store_true",
+                             help="Acknowledge matching queued revocation(s) while keeping existing remote copy")
+    push_parser.add_argument("--all", action="store_true", help="Apply revocation resolution to all queued items")
     push_parser.set_defaults(func=cmd_push)
 
     from .opencode import add_parsers as add_opencode_parsers
     add_opencode_parsers(subparsers)
+
+    from .timeline import add_parser as add_timeline_parser
+    add_timeline_parser(subparsers)
 
     # install-codex-hooks command
     codex_parser = subparsers.add_parser(
@@ -661,6 +748,16 @@ def main() -> int:
     claude_hooks_parser.add_argument("--settings-file", default="~/.claude/settings.json")
     claude_hooks_parser.set_defaults(func=cmd_install_claude_hooks)
 
+    # install-antigravity-hooks command
+    agy_hooks_parser = subparsers.add_parser(
+        "install-antigravity-hooks",
+        help="Install claude-note plugin & hooks in ~/.gemini/config/plugins/claude-note",
+    )
+    agy_hooks_parser.add_argument("--plugin-dir", default="~/.gemini/config/plugins/claude-note")
+    agy_hooks_parser.add_argument("--no-rules", action="store_true", help="Skip rules/AGENTS.md")
+    agy_hooks_parser.add_argument("--no-skills", action="store_true", help="Skip skills/ingest/SKILL.md")
+    agy_hooks_parser.set_defaults(func=cmd_install_antigravity_hooks)
+
     # remember command
     remember_parser = subparsers.add_parser(
         "remember", help="Write a typed lesson now and reindex, so the next prompt can recall it"
@@ -673,6 +770,7 @@ def main() -> int:
     remember_parser.add_argument("--why", help="Why it matters")
     remember_parser.add_argument("--how", help="How to apply it")
     remember_parser.add_argument("--folder", help="Vault subfolder (default: vault root)")
+    remember_parser.add_argument("--source", action="append", help="Optional derivation source path (repeatable)")
     remember_parser.add_argument("--no-index", action="store_true", help="Skip `qmd update`")
     remember_parser.set_defaults(func=_cmd_remember)
 
@@ -682,6 +780,7 @@ def main() -> int:
     )
     setup_parser.add_argument("--dry-run", "-n", action="store_true", help="Show what would change")
     setup_parser.add_argument("--codex", action="store_true", help="Also wire Codex (hooks.json, AGENTS.md)")
+    setup_parser.add_argument("--antigravity", action="store_true", help="Also wire Google Antigravity plugin & hooks")
     setup_parser.add_argument("--no-claude-memory", action="store_true",
                               help="Do not index Claude Code's per-project memory files")
     setup_parser.add_argument("--no-rules", action="store_true",
@@ -693,13 +792,14 @@ def main() -> int:
     setup_parser.add_argument("--vault-name", default="notes", help="QMD collection name for the vault")
     setup_parser.add_argument("--claude-settings", default="~/.claude/settings.json")
     setup_parser.add_argument("--codex-hooks", default="~/.codex/hooks.json")
+    setup_parser.add_argument("--antigravity-plugin", default="~/.gemini/config/plugins/claude-note")
     setup_parser.set_defaults(func=_cmd_setup)
 
     # Answered in entry.py before this parser (no config import); listed for --help.
     for name, text in (("recall", "Search prior knowledge the way the recall hook does"),
                        ("doctor", "Prove the knowledge loop works end to end"),
                        ("refresh", "Refresh the QMD index (text, then vectors) with a heartbeat"),
-                       ("hook", "Hook handlers: `hook recall`, `hook sentinel`"),
+                       ("hook", "Hook handlers: `hook recall`, `hook sentinel`, `hook antigravity`"),
                        ("eval", "Measure recall: labelled runs, live signals, answer A/B, dashboard")):
         subparsers.add_parser(name, help=text, add_help=False)
 
@@ -714,7 +814,7 @@ def main() -> int:
         "--title", "-t", help="Override title (default: filename)"
     )
     ingest_parser.add_argument(
-        "--model", "-m", help="Override Claude model"
+        "--model", "-m", help="Override synthesis model"
     )
     ingest_parser.add_argument(
         "--dry-run", "-n", action="store_true",
@@ -725,6 +825,18 @@ def main() -> int:
         help="Internal mode: create int-* notes in internal/ (default: lit-* in literature/)"
     )
     ingest_parser.set_defaults(func=cmd_ingest)
+
+    # dream command
+    dream_parser = subparsers.add_parser(
+        "dream", help="Distill notes/sessions into rolling _profile.md and _ledger.md"
+    )
+    dream_parser.add_argument("directory", help="Directory of Markdown notes/sessions to distill")
+    dream_parser.add_argument("--llm", action="store_true", help="Use configured LLM backend to distill atomic facts & preferences")
+    dream_parser.add_argument("--model", "-m", default="haiku", help="Model for --llm mode (default: haiku; auto-mapped on Codex/Gemini)")
+    dream_parser.add_argument("--backend", choices=["auto", "claude", "codex", "gemini", "antigravity"], default=None,
+                              help="LLM backend for --llm (default: auto / config.toml [synthesis].backend)")
+    dream_parser.add_argument("--batch-size", type=int, default=8, help="Sessions per LLM batch (default: 8)")
+    dream_parser.set_defaults(func=cmd_dream)
 
     args = parser.parse_args()
 
