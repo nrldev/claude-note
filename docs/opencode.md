@@ -1,9 +1,17 @@
-# OpenCode V1 integration
+# OpenCode integration
 
-Tested with OpenCode and `@opencode-ai/plugin` 1.19.4. OpenCode V2 has a different
-plugin API and is not supported by this adapter. This integration reuses the
-configured Claude Note vault, recall engine, worker, synthesis mode and source
-policy; it does not start another embedding/reranking service.
+`install-opencode` reads `opencode --version` and installs the matching adapter:
+V2 (tested with 2.6.6, `opencode_plugin_v2.mjs`) or V1 (tested with 1.19.4,
+`opencode_plugin.mjs`). OpenCode 2 cannot load the V1 plugin, so rerun the
+installer after upgrading OpenCode. This integration reuses the configured Claude
+Note vault, recall engine, worker, synthesis mode and source policy; it does not
+start another embedding/reranking service.
+
+The V2 adapter uses the `context` and `compaction` session hooks for recall,
+`execute.after` of the `shell` tool for the sentinel, the shell `create.before`
+hook for `CLAUDE_NOTE_ASSISTANT`, and `session.execution.*` events for capture.
+It converts V2 messages to the export shape below. The hook names listed under
+Behavior are the V1 ones.
 
 ## Install
 

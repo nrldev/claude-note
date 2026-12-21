@@ -1,9 +1,10 @@
-"""OpenCode V1 plugin installation and lossless local session capture."""
+"""OpenCode V1/V2 plugin installation and lossless local session capture."""
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,11 +16,25 @@ PLUGIN_HEADER = '// Claude Note OpenCode integration (managed by claude-note)'
 
 
 def add_parsers(sub):
-    install = sub.add_parser('install-opencode', help='Install OpenCode V1 recall, sentinel and capture plugin')
+    install = sub.add_parser('install-opencode', help='Install OpenCode recall, sentinel and capture plugin')
     install.add_argument('--plugin-dir', default='', help='Override ~/.config/opencode/plugins')
     install.add_argument('--command', dest='command_path', default='', help='Absolute claude-note executable')
     install.add_argument('--dry-run', action='store_true')
     sub.add_parser('opencode-capture', help='Capture an OpenCode session export from stdin (local only)')
+
+
+def _template_name():
+    """OpenCode 2 cannot load the V1 function plugin, so follow the installed host."""
+    binary = shutil.which('opencode')
+    if binary:
+        try:
+            output = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            output = ''
+        match = re.search(r'(\d+)\.\d+', output)
+        if match and int(match.group(1)) >= 2:
+            return 'opencode_plugin_v2.mjs'
+    return 'opencode_plugin.mjs'
 
 
 def install_plugin(plugin_dir=None, command=None, *, dry_run=False):
@@ -28,7 +43,7 @@ def install_plugin(plugin_dir=None, command=None, *, dry_run=False):
     executable = command or shutil.which('claude-note')
     if not executable or not Path(executable).is_absolute():
         raise ValueError('An absolute claude-note executable is required')
-    template = Path(__file__).with_name('opencode_plugin.mjs').read_text()
+    template = Path(__file__).with_name(_template_name()).read_text()
     body = template.replace('"__CLAUDE_NOTE_COMMAND__"', json.dumps(str(executable)))
     if target.is_symlink():
         raise ValueError('Refusing to replace a symlinked plugin')
