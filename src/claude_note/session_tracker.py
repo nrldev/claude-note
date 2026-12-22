@@ -297,6 +297,8 @@ def get_sessions_ready_for_write(debounce_seconds: float = None) -> list[str]:
         return ready
 
     for state_file in config.STATE_DIR.glob("*.json"):
+        if state_file.name == "vault_index.json":  # the vault index shares this directory
+            continue
         session_id = state_file.stem
         try:
             state = load_session_state(session_id)
@@ -384,6 +386,8 @@ def get_pending_synthesis_sessions() -> list[str]:
         return []
     pending = []
     for path in config.STATE_DIR.glob("*.json"):
+        if path.name == "vault_index.json":  # the vault index shares this directory
+            continue
         try:
             state = load_session_state(path.stem)
             if state and state.synthesis_pending and not state.synthesis_parked:
